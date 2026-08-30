@@ -34,6 +34,10 @@ export interface Connection {
   channels: Set<string>
   status: ConnectionStatus
   connectedAt: Date | null
+  // When the link last went down. Separate from connectedAt on purpose (card
+  // #g5kcdy): `status` used to derive "uptime" from connectedAt even while
+  // disconnected, so a dead link reported a growing uptime. Two states, two stamps.
+  disconnectedAt: Date | null
 }
 
 // Strip protocol prefixes to get a bare host for use as map key.
@@ -133,6 +137,7 @@ export class ConnectionPool {
       channels: new Set<string>(),
       status: 'connecting',
       connectedAt: null,
+      disconnectedAt: null,
     }
 
     this.connections.set(key, conn)
@@ -161,6 +166,7 @@ export class ConnectionPool {
         this.stableTimers.delete(key)
         if (this.connections.get(key) === conn) this.retryAttempts.delete(key)
       }, this.stableMs))
+      conn.disconnectedAt = null
       // Bug #3: set primaryHost only after successful registration, not before connect()
       if (this.primaryHost === null) {
         this.primaryHost = key  // key is now host:port
@@ -247,6 +253,7 @@ export class ConnectionPool {
 
     client.on('close', (maybeErr?: Error | false) => {
       conn.status = 'disconnected'
+      if (conn.disconnectedAt === null) conn.disconnectedAt = new Date()
       conn.channels.clear()
       clearTimeout(this.stableTimers.get(key))
       this.stableTimers.delete(key)
@@ -288,6 +295,9 @@ export class ConnectionPool {
     client.on('socket close', () => {
       multiline.reset()
       conn.status = 'disconnected'
+      // First drop wins: a flap emits socket close AND close, and the honest
+      // answer to "offline for how long" is since the FIRST of them.
+      if (conn.disconnectedAt === null) conn.disconnectedAt = new Date()
       conn.channels.clear()
       this.onSocketClose?.(conn)
     })
