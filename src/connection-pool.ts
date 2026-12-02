@@ -60,8 +60,19 @@ function resolveKey(connections: Map<string, Connection>, server: string): strin
   return null
 }
 
+export const RECONNECT_BASE_MS = 3000
+export const RECONNECT_MAX_MS = 5 * 60 * 1000
+
+/** Capped exponential backoff: 3s, 6s, 12s ... max 5 min. `attempt` is 0-based. */
+export function reconnectDelayMs(attempt: number, baseMs = RECONNECT_BASE_MS): number {
+  return Math.min(baseMs * 2 ** Math.min(attempt, 30), RECONNECT_MAX_MS)
+}
+
 export class ConnectionPool {
   private connections = new Map<string, Connection>()
+  // Consecutive self-heal retries per server key; reset on successful registration.
+  private retryAttempts = new Map<string, number>()
+  public retryBaseMs = RECONNECT_BASE_MS
   private primaryHost: string | null = null
 
   // Callbacks that consumers can hook into to react to IRC events per-connection.
@@ -136,6 +147,7 @@ export class ConnectionPool {
     client.on('registered', () => {
       conn.status = 'connected'
       conn.connectedAt = new Date()
+      this.retryAttempts.delete(key)
       // Bug #3: set primaryHost only after successful registration, not before connect()
       if (this.primaryHost === null) {
         this.primaryHost = key  // key is now host:port
@@ -231,9 +243,18 @@ export class ConnectionPool {
       // our own retry in exactly that case so a cold-boot registration hang can't strand a
       // bridge permanently. Tested against the real irc-framework shape, 3/3 passing
       // (see connection-pool-fix.patch / test-scratch in bandit's research notes).
-      if (conn.connectedAt === null && this.connections.get(key) === conn) {
+      //
+      // Gap #2 (2026-08-30 buttermilk, 2026-12-01 bingo): a connection that registered
+      // earlier but whose LATER reconnect attempt closes before re-registering is abandoned
+      // too (reconnect_attempts resets on socket-open, safely_registered is false), and
+      // connectedAt is never reset -- so gate on "we did not ask for this close" instead:
+      // pool.disconnect() sets auto_reconnect=false first. Capped exponential backoff so a
+      // permanent failure (bad password) cannot hot-loop.
+      if (conn.client.options.auto_reconnect !== false && this.connections.get(key) === conn) {
         this.connections.delete(key)
-        setTimeout(() => { this.connect(config).catch(() => {}) }, 3000)
+        const attempt = this.retryAttempts.get(key) ?? 0
+        this.retryAttempts.set(key, attempt + 1)
+        setTimeout(() => { this.connect(config).catch(() => {}) }, reconnectDelayMs(attempt, this.retryBaseMs))
       }
     })
 
