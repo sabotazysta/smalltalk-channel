@@ -60,8 +60,8 @@ describe('self-heal after close', () => {
     expect(stub.connectCalls).toBe(1)
   })
 
-  test('consecutive failures back off; registration resets the counter', async () => {
-    const pool = new ConnectionPool(); pool.retryBaseMs = 30
+  test('consecutive failures back off; a stable registration resets the counter', async () => {
+    const pool = new ConnectionPool(); pool.retryBaseMs = 30; pool.stableMs = 10
     await pool.connect(CONFIG)
     stub.instances[0].emit('close')          // retry in 30ms
     await sleep(50)
@@ -71,10 +71,49 @@ describe('self-heal after close', () => {
     expect(stub.connectCalls).toBe(2)        // not yet
     await sleep(60)
     expect(stub.connectCalls).toBe(3)
-    stub.instances[2].emit('registered')     // reset
+    stub.instances[2].emit('registered')
+    await sleep(30)                          // stable -> reset
     stub.instances[2].emit('close')          // back to 30ms
     await sleep(50)
     expect(stub.connectCalls).toBe(4)
+  })
+})
+
+describe('backoff lifecycle', () => {
+  test('disconnect during a pending backoff cancels the retry and does not throw', async () => {
+    const pool = new ConnectionPool(); pool.retryBaseMs = 40
+    await pool.connect(CONFIG)
+    stub.instances[0].emit('registered')
+    stub.instances[0].emit('close')          // retry pending, connection key already gone
+    await pool.disconnect('irc.test')
+    await sleep(100)
+    expect(stub.connectCalls).toBe(1)
+  })
+
+  test('a kill shortly after registration keeps backing off', async () => {
+    const pool = new ConnectionPool(); pool.retryBaseMs = 30; pool.stableMs = 1000
+    await pool.connect(CONFIG)
+    stub.instances[0].emit('registered'); stub.instances[0].emit('close')   // 30ms
+    await sleep(50)
+    expect(stub.connectCalls).toBe(2)
+    stub.instances[1].emit('registered'); stub.instances[1].emit('close')   // 60ms, not reset
+    await sleep(40)
+    expect(stub.connectCalls).toBe(2)
+    await sleep(60)
+    expect(stub.connectCalls).toBe(3)
+  })
+
+  test('stable for stableMs resets the counter', async () => {
+    const pool = new ConnectionPool(); pool.retryBaseMs = 30; pool.stableMs = 60
+    await pool.connect(CONFIG)
+    stub.instances[0].emit('close')          // attempt 0 -> 30ms
+    await sleep(50)
+    expect(stub.connectCalls).toBe(2)
+    stub.instances[1].emit('registered')
+    await sleep(100)                         // stays up past stableMs -> reset
+    stub.instances[1].emit('close')          // back to 30ms (not 60ms)
+    await sleep(50)
+    expect(stub.connectCalls).toBe(3)
   })
 })
 

@@ -73,6 +73,12 @@ export class ConnectionPool {
   // Consecutive self-heal retries per server key; reset on successful registration.
   private retryAttempts = new Map<string, number>()
   public retryBaseMs = RECONNECT_BASE_MS
+  // Pending backoff timers per key (cleared by disconnect()).
+  private retryTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  // Counter resets only after a connection stayed registered this long (a ban that
+  // kills us seconds after registering must keep backing off).
+  private stableTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  public stableMs = 60_000
   private primaryHost: string | null = null
 
   // Callbacks that consumers can hook into to react to IRC events per-connection.
@@ -147,7 +153,11 @@ export class ConnectionPool {
     client.on('registered', () => {
       conn.status = 'connected'
       conn.connectedAt = new Date()
-      this.retryAttempts.delete(key)
+      clearTimeout(this.stableTimers.get(key))
+      this.stableTimers.set(key, setTimeout(() => {
+        this.stableTimers.delete(key)
+        if (this.connections.get(key) === conn) this.retryAttempts.delete(key)
+      }, this.stableMs))
       // Bug #3: set primaryHost only after successful registration, not before connect()
       if (this.primaryHost === null) {
         this.primaryHost = key  // key is now host:port
@@ -226,6 +236,8 @@ export class ConnectionPool {
     client.on('close', (maybeErr?: Error | false) => {
       conn.status = 'disconnected'
       conn.channels.clear()
+      clearTimeout(this.stableTimers.get(key))
+      this.stableTimers.delete(key)
       // websocket transport passes the last socket error (or `false`) as the
       // close event's argument -- previously discarded entirely, which is why
       // a stuck-registration loop showed as a bare "CLOSE ... never-registered"
@@ -254,7 +266,10 @@ export class ConnectionPool {
         this.connections.delete(key)
         const attempt = this.retryAttempts.get(key) ?? 0
         this.retryAttempts.set(key, attempt + 1)
-        setTimeout(() => { this.connect(config).catch(() => {}) }, reconnectDelayMs(attempt, this.retryBaseMs))
+        this.retryTimers.set(key, setTimeout(() => {
+          this.retryTimers.delete(key)
+          this.connect(config).catch(() => {})
+        }, reconnectDelayMs(attempt, this.retryBaseMs)))
       }
     })
 
@@ -334,8 +349,21 @@ export class ConnectionPool {
   async disconnect(host: string): Promise<void> {
     const key = resolveKey(this.connections, host)
     if (!key) {
+      // Only a pending backoff retry exists: cancel it instead of throwing.
+      const pending = resolveKey(this.retryTimers, host)
+      if (pending) {
+        clearTimeout(this.retryTimers.get(pending))
+        this.retryTimers.delete(pending)
+        this.retryAttempts.delete(pending)
+        return
+      }
       throw new Error(`no connection to ${host}`)
     }
+    clearTimeout(this.retryTimers.get(key))
+    this.retryTimers.delete(key)
+    clearTimeout(this.stableTimers.get(key))
+    this.stableTimers.delete(key)
+    this.retryAttempts.delete(key)
     const conn = this.connections.get(key)!
     if (!conn) {
       throw new Error(`no connection to ${host}`)
