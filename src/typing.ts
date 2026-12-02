@@ -126,20 +126,39 @@ export class TypingTracker {
   }
 }
 
+// Largest invite-only channel (members, us included) where unmentioned messages still show
+// typing: a human plus a minion or two. Bigger groups, and #urgent, get typing on mention only —
+// otherwise every agent in the room answers one message with a TAGMSG storm.
+export const SMALL_GROUP_MAX_MEMBERS = 4
+
 /**
  * Should a live channel message make us show "typing…" in that channel?
  * The plugin cannot see the session's turns, only what it forwards, so "addressed" is
- * decided here: a mention of our nick, the gate channel (#urgent), or an invite-only
- * channel (a small group, where the agent is expected to answer unprompted).
+ * decided here: a mention of our current nick (any channel), or any message in an
+ * invite-only channel with a KNOWN member count ≤ SMALL_GROUP_MAX_MEMBERS. Unknown count
+ * (no NAMES yet) = no typing. #urgent without a mention gets none (storm across the fleet).
  */
 export function channelTypingTrigger(o: {
   channel: string
-  gateChannel: string
   mention: boolean
   inviteOnly: ReadonlySet<string>
+  memberCount: number | undefined
 }): boolean {
-  const ch = o.channel.toLowerCase()
-  return o.mention || ch === o.gateChannel.toLowerCase() || o.inviteOnly.has(ch)
+  if (o.mention) return true
+  return o.inviteOnly.has(o.channel.toLowerCase())
+    && o.memberCount !== undefined && o.memberCount <= SMALL_GROUP_MAX_MEMBERS
+}
+
+// Characters allowed in an IRC nick (RFC 2812 letters/digits/special + '-'); a mention is our
+// nick not glued to more of them, so `bandit.`, `(bandit)`, `bandit:`, `@bandit` match and
+// `bandits`, `bandit_bot`, `xbandit` do not.
+const NICK_CHAR = 'A-Za-z0-9\\-_\\[\\]\\\\`^{}|'
+
+/** Is `nick` (pass the CURRENT nick, so it follows nick changes) mentioned in `text`? */
+export function isMention(text: string, nick: string): boolean {
+  if (!nick) return false
+  const escaped = nick.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  return new RegExp(`(?<![${NICK_CHAR}])${escaped}(?![${NICK_CHAR}])`, 'i').test(text)
 }
 
 /**

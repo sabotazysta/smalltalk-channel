@@ -3,7 +3,8 @@
 
 import { test, expect, describe } from 'bun:test'
 import {
-  TypingTracker, isServiceNick, defaultShouldAck, channelTypingTrigger, applyChannelModes, type TypingClient,
+  TypingTracker, isServiceNick, defaultShouldAck, channelTypingTrigger, applyChannelModes, isMention,
+  SMALL_GROUP_MAX_MEMBERS, type TypingClient,
 } from '../typing'
 
 function fakeClient(caps: string[] = ['message-tags']) {
@@ -196,12 +197,13 @@ describe('defaultShouldAck', () => {
 // Channel typing: server.ts calls onChannelAddressed only when channelTypingTrigger says the
 // message is addressed to us; these tests drive both halves the way server.ts does.
 describe('channel typing', () => {
-  const GATE = '#urgent'
   // What server.ts does for one live channel message.
   function deliver(t: TypingTracker, client: TypingClient, o: {
-    channel: string, nick: string, mention?: boolean, inviteOnly?: Set<string>,
+    channel: string, nick: string, mention?: boolean, inviteOnly?: Set<string>, members?: number,
   }) {
-    if (channelTypingTrigger({ channel: o.channel, gateChannel: GATE, mention: !!o.mention, inviteOnly: o.inviteOnly ?? new Set() })) {
+    if (channelTypingTrigger({
+      channel: o.channel, mention: !!o.mention, inviteOnly: o.inviteOnly ?? new Set(), memberCount: o.members,
+    })) {
       t.onChannelAddressed(client, 'pony', o.nick, o.channel)
     }
   }
@@ -214,22 +216,37 @@ describe('channel typing', () => {
     t.onReplySent(client, '#general')
   })
 
-  test('#urgent (any message) -> active', () => {
+  test('#urgent without a mention -> nothing (fleet-wide storm); with a mention -> active', () => {
     const { client, sent } = fakeClient()
     const t = new TypingTracker({ enabled: true })
-    deliver(t, client, { channel: '#Urgent', nick: 'jedrzej' })
-    expect(sent).toEqual([['#Urgent', { '+typing': 'active' }]])
+    deliver(t, client, { channel: '#urgent', nick: 'jedrzej', members: 30 })
+    expect(sent).toEqual([])
+    deliver(t, client, { channel: '#urgent', nick: 'jedrzej', mention: true, members: 30 })
+    expect(sent).toEqual([['#urgent', { '+typing': 'active' }]])
     t.onReplySent(client, '#urgent')
   })
 
-  test('invite-only group, no mention -> active', () => {
+  test('small invite-only group (<= 4 members), no mention -> active', () => {
     const { client, sent } = fakeClient()
     const t = new TypingTracker({ enabled: true })
     const inviteOnly = new Set<string>()
     applyChannelModes(inviteOnly, '#Team-Pony', [{ mode: '+n' }, { mode: '+i' }], true)
-    deliver(t, client, { channel: '#team-pony', nick: 'jedrzej', inviteOnly })
+    deliver(t, client, { channel: '#team-pony', nick: 'jedrzej', inviteOnly, members: SMALL_GROUP_MAX_MEMBERS })
     expect(sent).toEqual([['#team-pony', { '+typing': 'active' }]])
     t.onReplySent(client, '#team-pony')
+  })
+
+  test('invite-only group too big, or member count unknown, no mention -> nothing', () => {
+    const { client, sent } = fakeClient()
+    const t = new TypingTracker({ enabled: true })
+    const inviteOnly = new Set(['#ops'])
+    deliver(t, client, { channel: '#ops', nick: 'jedrzej', inviteOnly, members: SMALL_GROUP_MAX_MEMBERS + 1 })
+    deliver(t, client, { channel: '#ops', nick: 'jedrzej', inviteOnly })              // no NAMES yet
+    deliver(t, client, { channel: '#general', nick: 'jedrzej', members: 2 })        // small but open
+    expect(sent).toEqual([])
+    deliver(t, client, { channel: '#ops', nick: 'jedrzej', inviteOnly, members: 12, mention: true })
+    expect(sent).toEqual([['#ops', { '+typing': 'active' }]])
+    t.onReplySent(client, '#ops')
   })
 
   test('unaddressed message in an open channel -> nothing, and send stays silent', async () => {
@@ -332,5 +349,26 @@ describe('applyChannelModes', () => {
     applyChannelModes(s, '#g', [{ mode: '+i' }], false)
     applyChannelModes(s, '#g', [{ mode: '+nt' }], true)   // full list without +i clears it
     expect(s.has('#g')).toBe(false)
+  })
+})
+
+describe('isMention', () => {
+  test('accepts punctuation around the nick', () => {
+    for (const text of ['bandit: hi', 'hi bandit.', '(bandit) look', 'ping @bandit', 'bandit, ok?', 'BANDIT!', 'bandit']) {
+      expect(isMention(text, 'bandit')).toBe(true)
+    }
+  })
+  test('rejects the nick glued to other nick characters', () => {
+    for (const text of ['bandits rule', 'xbandit', 'bandit_bot here', 'bandit-2 said', '[bandit]x', 'no mention']) {
+      expect(isMention(text, 'bandit')).toBe(false)
+    }
+  })
+  test('nick with regex/special chars, and the CURRENT nick is what counts', () => {
+    expect(isMention('hey bob[m]: there', 'bob[m]')).toBe(true)
+    expect(isMention('hey bobxm: there', 'bob[m]')).toBe(false)
+    // after a nick change server.ts passes the new nick: old one no longer matches
+    expect(isMention('bandit: hi', 'bandit_')).toBe(false)
+    expect(isMention('bandit_: hi', 'bandit_')).toBe(true)
+    expect(isMention('anything', '')).toBe(false)
   })
 })
