@@ -27,7 +27,7 @@ import { join } from 'path'
 import { ConnectionPool, type Connection } from './connection-pool.js'
 import { verifyMessage, signMessage, preloadIdentityKey, verificationPrefix, resolveOperatorAccounts, type VerificationResult } from './verify.js'
 import { parseWhoisChannels, unionChannels } from './channels.js'
-import { TypingTracker } from './typing.js'
+import { TypingTracker, channelTypingTrigger, applyChannelModes, isMention } from './typing.js'
 
 // ---------------------------------------------------------------------------
 // Config
@@ -271,6 +271,7 @@ type ConnState = {
   pendingTopics: Map<string, PendingTopic>
   channelThrottle: Map<string, ThrottleEntry>
   typing: TypingTracker
+  inviteOnly: Set<string>  // lowercased channels currently +i (from MODE replies/changes)
 }
 
 const connStates = new Map<string, ConnState>()
@@ -302,6 +303,7 @@ function getState(host: string, port: number): ConnState {
       pendingTopics: new Map(),
       channelThrottle: new Map(),
       typing: new TypingTracker({ enabled: IRC_TYPING }),
+      inviteOnly: new Set(),
     }
     connStates.set(key, s)
   }
@@ -318,9 +320,28 @@ const pool = new ConnectionPool()
 // Helpers
 // ---------------------------------------------------------------------------
 
-function isMention(text: string, nick: string): boolean {
-  const escaped = nick.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  return new RegExp(`(?:^|\\s|@)${escaped}(?:\\s|[,:!?]|$)`, 'i').test(text)
+// Our nick as the server knows it NOW (irc-framework follows NICK changes and 433 fallbacks);
+// the configured nick only until the client has one.
+function currentNick(conn: Connection): string {
+  return conn.client.user?.nick || conn.config.nick
+}
+
+// MODE (for +i) and NAMES (member count) per channel, for channel typing. Spread out, one channel
+// per CHANNEL_INFO_SPACING_MS, so a reconnect with many channels doesn't burst the server.
+const CHANNEL_INFO_SPACING_MS = 300
+function queryChannelInfo(conn: Connection, channels: Iterable<string>): void {
+  let i = 0
+  for (const ch of channels) {
+    const t = setTimeout(() => {
+      try {
+        conn.client.raw('MODE', ch)
+        conn.client.raw('NAMES', ch)
+      } catch (e) {
+        process.stderr.write(`smalltalk: channel info query for ${ch} failed: ${e}\n`)
+      }
+    }, CHANNEL_INFO_SPACING_MS * i++)
+    t.unref?.()
+  }
 }
 
 function serverPrefix(conn: Connection): string {
@@ -405,7 +426,7 @@ async function handleMessage(conn: Connection, event: {
 }) {
   const st = getState(conn.config.host, conn.config.port)
   const gateChannel = (conn.config.gateChannel ?? '#urgent').toLowerCase()
-  const myNick = conn.config.nick
+  const myNick = currentNick(conn)
 
   // CHATHISTORY batch collection (handle both draft/chathistory and chathistory batch types)
   if (event.batch?.type === 'chathistory' || event.batch?.type === 'draft/chathistory') {
@@ -502,6 +523,14 @@ async function handleMessage(conn: Connection, event: {
 
   const channel = event.target
 
+  // Receipt signal for channels, addressed messages only: a mention, or a small +i group.
+  const mentioned = isMention(event.message, myNick)
+  if (channelTypingTrigger({
+    channel, mention: mentioned, inviteOnly: st.inviteOnly, memberCount: st.channelUsers.get(targetLower)?.size,
+  })) {
+    st.typing.onChannelAddressed(conn.client, myNick, event.nick, channel)
+  }
+
   // TIER 1: #urgent
   if (targetLower === gateChannel) {
     emitHighPriority({
@@ -516,7 +545,7 @@ async function handleMessage(conn: Connection, event: {
   }
 
   // TIER 1: Mentions
-  if (isMention(event.message, myNick)) {
+  if (mentioned) {
     emitHighPriority({
       content: `${prefix}${verifiedPrefix}[MENTION] <${event.nick}> in ${channel}: ${event.message}`,
       channel,
@@ -569,6 +598,8 @@ pool.onRegistered = (conn) => {
   for (const ch of channelsToJoin) {
     conn.client.join(ch)
   }
+  // +i and member count for channel typing (always-on sends no JOIN echo, so no NAMES either)
+  queryChannelInfo(conn, channelsToJoin)
   // Fire-and-forget: never gate registration on the server answering.
   void seedChannelsFromServer(conn)
 }
@@ -612,6 +643,7 @@ async function seedChannelsFromServer(conn: Connection): Promise<void> {
     st.joinedChannels = new Set(merged)
 
     const added = merged.filter((c) => !before.has(c))
+    queryChannelInfo(conn, added)  // +i and member count for channel typing
     if (added.length > 0) {
       persistJoinedChannels(connKey(conn.config.host, conn.config.port), st.joinedChannels)
     }
@@ -638,27 +670,49 @@ pool.onJoin = (conn, event) => {
     st.joinedChannels.add(event.channel.toLowerCase())
     persistJoinedChannels(connKey(conn.config.host, conn.config.port), st.joinedChannels)
     process.stderr.write(`smalltalk: [${normalizeHost(conn.config.host)}] joined ${event.channel}\n`)
+    queryChannelInfo(conn, [event.channel])  // +i and member count for channel typing
     // Send !register to #general on session start if skills are configured
     if (conn.config.skills && event.channel.toLowerCase() === '#general') {
       conn.client.say('#general', `!register ${conn.config.skills}`)
       process.stderr.write(`smalltalk: [${normalizeHost(conn.config.host)}] sent !register with skills: ${conn.config.skills}\n`)
     }
+  } else {
+    // Keep the member count (channel typing) current between NAMES replies.
+    getState(conn.config.host, conn.config.port).channelUsers.get(event.channel.toLowerCase())?.add(event.nick)
   }
 }
 
 pool.onPart = (conn, event) => {
+  const st = getState(conn.config.host, conn.config.port)
+  const ch = event.channel.toLowerCase()
   if (event.nick === conn.config.nick) {
-    const st = getState(conn.config.host, conn.config.port)
-    st.joinedChannels.delete(event.channel.toLowerCase())
+    st.joinedChannels.delete(ch)
     persistJoinedChannels(connKey(conn.config.host, conn.config.port), st.joinedChannels)
+    forgetChannel(st, ch)
+  } else {
+    st.channelUsers.get(ch)?.delete(event.nick)
   }
 }
 
+// We left `ch`: its +i flag and member list are no longer ours to know (re-learned on rejoin).
+function forgetChannel(st: ConnState, ch: string): void {
+  st.inviteOnly.delete(ch)
+  st.channelUsers.delete(ch)
+}
+
+pool.onQuit = (conn, event) => {
+  for (const users of getState(conn.config.host, conn.config.port).channelUsers.values()) users.delete(event.nick)
+}
+
 pool.onKick = (conn, event) => {
+  const st = getState(conn.config.host, conn.config.port)
+  const ch = event.channel.toLowerCase()
   if (event.kicked === conn.config.nick) {
-    const st = getState(conn.config.host, conn.config.port)
-    st.joinedChannels.delete(event.channel.toLowerCase())
+    st.joinedChannels.delete(ch)
     persistJoinedChannels(connKey(conn.config.host, conn.config.port), st.joinedChannels)
+    forgetChannel(st, ch)
+  } else {
+    st.channelUsers.get(ch)?.delete(event.kicked)
   }
 }
 
@@ -672,6 +726,10 @@ pool.onUserlist = (conn, event) => {
     st.pendingNames.delete(ch)
     pending.resolve(event.users.map((u) => u.nick))
   }
+}
+
+pool.onChannelModes = (conn, event) => {
+  applyChannelModes(getState(conn.config.host, conn.config.port).inviteOnly, event.channel, event.modes, event.full)
 }
 
 pool.onTopic = (conn, event) => {
@@ -716,7 +774,9 @@ pool.onClose = (conn) => {
     `CLOSE nick=${conn.config.nick} host=${conn.config.host}:${conn.config.port} ` +
     `wasConnectedFor=${uptimeMs === null ? 'never-registered' : `${Math.round(uptimeMs / 1000)}s`}`
   )
-  // Don't clear joinedChannels — they're needed for rejoin after auto-reconnect
+  // Don't clear joinedChannels — they're needed for rejoin after auto-reconnect.
+  // Do clear +i flags: modes can change while we're away; re-queried on registration.
+  getState(conn.config.host, conn.config.port).inviteOnly.clear()
   // Status is already set to 'disconnected' by the connection pool
 }
 

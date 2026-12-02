@@ -104,6 +104,8 @@ export class ConnectionPool {
   public onPreRegRaw?: (conn: Connection, line: string) => void
   public onUserlist?: (conn: Connection, event: { channel: string; users: Array<{ nick: string; modes: string[] }> }) => void
   public onTopic?: (conn: Connection, event: { channel: string; topic: string; nick?: string }) => void
+  // Channel modes: `full` = RPL_CHANNELMODEIS (the whole set), otherwise a MODE change.
+  public onChannelModes?: (conn: Connection, event: { channel: string; modes: Array<{ mode: string }>; full: boolean }) => void
   public onBatchStartChathistory?: (conn: Connection, event: { id: string; type: string; params: string[] }) => void
   public onBatchEndChathistory?: (conn: Connection, event: { id: string; type: string; params: string[] }) => void
 
@@ -201,6 +203,15 @@ export class ConnectionPool {
 
     client.on('topic', (event: { channel: string; topic: string; nick?: string }) => {
       this.onTopic?.(conn, event)
+    })
+
+    client.on('channel info', (event: { channel: string; modes?: Array<{ mode: string }> }) => {
+      // 'channel info' also carries creation time / URL — only the RPL_CHANNELMODEIS shape has modes.
+      if (event.modes) this.onChannelModes?.(conn, { channel: event.channel, modes: event.modes, full: true })
+    })
+
+    client.on('mode', (event: { target: string; modes: Array<{ mode: string }> }) => {
+      if (/^[#&]/.test(event.target)) this.onChannelModes?.(conn, { channel: event.target, modes: event.modes, full: false })
     })
 
     client.on('privmsg', (event: {
