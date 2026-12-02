@@ -2,7 +2,9 @@
 // Run: bun test src/tests/typing.test.ts
 
 import { test, expect, describe } from 'bun:test'
-import { TypingTracker, isServiceNick, defaultShouldAck, type TypingClient } from '../typing'
+import {
+  TypingTracker, isServiceNick, defaultShouldAck, channelTypingTrigger, applyChannelModes, type TypingClient,
+} from '../typing'
 
 function fakeClient(caps: string[] = ['message-tags']) {
   const sent: Array<[string, Record<string, string>]> = []
@@ -188,5 +190,147 @@ describe('defaultShouldAck', () => {
     expect(defaultShouldAck('NickServ', 'pony')).toBe(false)
     expect(defaultShouldAck('irc.hanza.local', 'pony')).toBe(false)
     expect(defaultShouldAck('jedrzej', 'pony')).toBe(true)
+  })
+})
+
+// Channel typing: server.ts calls onChannelAddressed only when channelTypingTrigger says the
+// message is addressed to us; these tests drive both halves the way server.ts does.
+describe('channel typing', () => {
+  const GATE = '#urgent'
+  // What server.ts does for one live channel message.
+  function deliver(t: TypingTracker, client: TypingClient, o: {
+    channel: string, nick: string, mention?: boolean, inviteOnly?: Set<string>,
+  }) {
+    if (channelTypingTrigger({ channel: o.channel, gateChannel: GATE, mention: !!o.mention, inviteOnly: o.inviteOnly ?? new Set() })) {
+      t.onChannelAddressed(client, 'pony', o.nick, o.channel)
+    }
+  }
+
+  test('mention -> active to the channel', () => {
+    const { client, sent } = fakeClient()
+    const t = new TypingTracker({ enabled: true })
+    deliver(t, client, { channel: '#general', nick: 'jedrzej', mention: true })
+    expect(sent).toEqual([['#general', { '+typing': 'active' }]])
+    t.onReplySent(client, '#general')
+  })
+
+  test('#urgent (any message) -> active', () => {
+    const { client, sent } = fakeClient()
+    const t = new TypingTracker({ enabled: true })
+    deliver(t, client, { channel: '#Urgent', nick: 'jedrzej' })
+    expect(sent).toEqual([['#Urgent', { '+typing': 'active' }]])
+    t.onReplySent(client, '#urgent')
+  })
+
+  test('invite-only group, no mention -> active', () => {
+    const { client, sent } = fakeClient()
+    const t = new TypingTracker({ enabled: true })
+    const inviteOnly = new Set<string>()
+    applyChannelModes(inviteOnly, '#Team-Pony', [{ mode: '+n' }, { mode: '+i' }], true)
+    deliver(t, client, { channel: '#team-pony', nick: 'jedrzej', inviteOnly })
+    expect(sent).toEqual([['#team-pony', { '+typing': 'active' }]])
+    t.onReplySent(client, '#team-pony')
+  })
+
+  test('unaddressed message in an open channel -> nothing, and send stays silent', async () => {
+    const { client, sent } = fakeClient()
+    const t = new TypingTracker({ enabled: true, pausedAfterMs: 10 })
+    deliver(t, client, { channel: '#general', nick: 'jedrzej' })
+    await sleep(30)
+    t.onReplySent(client, '#general')
+    expect(sent).toEqual([])
+    expect(t.pendingCount()).toBe(0)
+  })
+
+  test('send to that channel -> done, and no paused afterwards', async () => {
+    const { client, sent } = fakeClient()
+    const t = new TypingTracker({ enabled: true, pausedAfterMs: 20 })
+    deliver(t, client, { channel: '#general', nick: 'jedrzej', mention: true })
+    t.onReplySent(client, '#General')
+    await sleep(40)
+    expect(sent).toEqual([
+      ['#general', { '+typing': 'active' }],
+      ['#General', { '+typing': 'done' }],
+    ])
+  })
+
+  test('no send within pausedAfterMs -> paused once, then nothing (no refresh)', async () => {
+    const { client, sent } = fakeClient()
+    const t = new TypingTracker({ enabled: true, pausedAfterMs: 20 })
+    deliver(t, client, { channel: '#general', nick: 'jedrzej', mention: true })
+    await sleep(60)
+    expect(sent).toEqual([
+      ['#general', { '+typing': 'active' }],
+      ['#general', { '+typing': 'paused' }],
+    ])
+    expect(t.pendingCount()).toBe(0)
+    t.onReplySent(client, '#general')
+    expect(sent.length).toBe(2)
+  })
+
+  test('default paused delay is 60 s', () => {
+    const { client } = fakeClient()
+    const delays: number[] = []
+    const orig = globalThis.setTimeout
+    globalThis.setTimeout = ((fn: () => void, ms?: number) => { delays.push(ms ?? 0); return orig(fn, 0) }) as typeof setTimeout
+    try {
+      new TypingTracker({ enabled: true }).onChannelAddressed(client, 'pony', 'jedrzej', '#general')
+    } finally {
+      globalThis.setTimeout = orig
+    }
+    expect(delays).toEqual([60_000])
+  })
+
+  test('channels are independent: done in one, paused in the other', async () => {
+    const { client, sent } = fakeClient()
+    const t = new TypingTracker({ enabled: true, pausedAfterMs: 20 })
+    deliver(t, client, { channel: '#a', nick: 'jedrzej', mention: true })
+    deliver(t, client, { channel: '#b', nick: 'jedrzej', mention: true })
+    t.onReplySent(client, '#a')
+    await sleep(50)
+    expect(sent).toEqual([
+      ['#a', { '+typing': 'active' }],
+      ['#b', { '+typing': 'active' }],
+      ['#a', { '+typing': 'done' }],
+      ['#b', { '+typing': 'paused' }],
+    ])
+  })
+
+  test('DM unchanged alongside a channel: DM and channel keys never mix', () => {
+    const { client, sent } = fakeClient()
+    const t = new TypingTracker({ enabled: true })
+    t.onDmReceived(client, 'pony', 'jedrzej')
+    deliver(t, client, { channel: '#general', nick: 'jedrzej', mention: true })
+    t.onReplySent(client, '#general')
+    t.onReplySent(client, 'jedrzej')
+    expect(sent).toEqual([
+      ['jedrzej', { '+typing': 'active' }],
+      ['#general', { '+typing': 'active' }],
+      ['#general', { '+typing': 'done' }],
+      ['jedrzej', { '+typing': 'done' }],
+    ])
+  })
+
+  test('mention from self or a service -> nothing', () => {
+    const { client, sent } = fakeClient()
+    const t = new TypingTracker({ enabled: true })
+    deliver(t, client, { channel: '#general', nick: 'Pony', mention: true })
+    deliver(t, client, { channel: '#general', nick: 'ChanServ', mention: true })
+    expect(sent).toEqual([])
+  })
+})
+
+describe('applyChannelModes', () => {
+  test('full list sets/clears +i; changes toggle it; case-insensitive', () => {
+    const s = new Set<string>()
+    applyChannelModes(s, '#G', [{ mode: '+i' }, { mode: '+t' }], true)
+    expect(s.has('#g')).toBe(true)
+    applyChannelModes(s, '#g', [{ mode: '+o' }], false)   // unrelated change keeps +i
+    expect(s.has('#g')).toBe(true)
+    applyChannelModes(s, '#g', [{ mode: '-i' }], false)
+    expect(s.has('#g')).toBe(false)
+    applyChannelModes(s, '#g', [{ mode: '+i' }], false)
+    applyChannelModes(s, '#g', [{ mode: '+nt' }], true)   // full list without +i clears it
+    expect(s.has('#g')).toBe(false)
   })
 })

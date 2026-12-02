@@ -27,7 +27,7 @@ import { join } from 'path'
 import { ConnectionPool, type Connection } from './connection-pool.js'
 import { verifyMessage, signMessage, preloadIdentityKey, verificationPrefix, resolveOperatorAccounts, type VerificationResult } from './verify.js'
 import { parseWhoisChannels, unionChannels } from './channels.js'
-import { TypingTracker } from './typing.js'
+import { TypingTracker, channelTypingTrigger, applyChannelModes } from './typing.js'
 
 // ---------------------------------------------------------------------------
 // Config
@@ -271,6 +271,7 @@ type ConnState = {
   pendingTopics: Map<string, PendingTopic>
   channelThrottle: Map<string, ThrottleEntry>
   typing: TypingTracker
+  inviteOnly: Set<string>  // lowercased channels currently +i (from MODE replies/changes)
 }
 
 const connStates = new Map<string, ConnState>()
@@ -302,6 +303,7 @@ function getState(host: string, port: number): ConnState {
       pendingTopics: new Map(),
       channelThrottle: new Map(),
       typing: new TypingTracker({ enabled: IRC_TYPING }),
+      inviteOnly: new Set(),
     }
     connStates.set(key, s)
   }
@@ -502,6 +504,12 @@ async function handleMessage(conn: Connection, event: {
 
   const channel = event.target
 
+  // Receipt signal for channels, addressed messages only: mention, #urgent, or a +i group.
+  const mentioned = isMention(event.message, myNick)
+  if (channelTypingTrigger({ channel, gateChannel, mention: mentioned, inviteOnly: st.inviteOnly })) {
+    st.typing.onChannelAddressed(conn.client, myNick, event.nick, channel)
+  }
+
   // TIER 1: #urgent
   if (targetLower === gateChannel) {
     emitHighPriority({
@@ -516,7 +524,7 @@ async function handleMessage(conn: Connection, event: {
   }
 
   // TIER 1: Mentions
-  if (isMention(event.message, myNick)) {
+  if (mentioned) {
     emitHighPriority({
       content: `${prefix}${verifiedPrefix}[MENTION] <${event.nick}> in ${channel}: ${event.message}`,
       channel,
@@ -568,6 +576,7 @@ pool.onRegistered = (conn) => {
   ])
   for (const ch of channelsToJoin) {
     conn.client.join(ch)
+    conn.client.raw('MODE', ch)  // learn +i for channel typing (always-on sends no JOIN echo)
   }
   // Fire-and-forget: never gate registration on the server answering.
   void seedChannelsFromServer(conn)
@@ -612,6 +621,7 @@ async function seedChannelsFromServer(conn: Connection): Promise<void> {
     st.joinedChannels = new Set(merged)
 
     const added = merged.filter((c) => !before.has(c))
+    for (const c of added) conn.client.raw('MODE', c)  // learn +i for channel typing
     if (added.length > 0) {
       persistJoinedChannels(connKey(conn.config.host, conn.config.port), st.joinedChannels)
     }
@@ -638,6 +648,7 @@ pool.onJoin = (conn, event) => {
     st.joinedChannels.add(event.channel.toLowerCase())
     persistJoinedChannels(connKey(conn.config.host, conn.config.port), st.joinedChannels)
     process.stderr.write(`smalltalk: [${normalizeHost(conn.config.host)}] joined ${event.channel}\n`)
+    conn.client.raw('MODE', event.channel)  // learn +i for channel typing
     // Send !register to #general on session start if skills are configured
     if (conn.config.skills && event.channel.toLowerCase() === '#general') {
       conn.client.say('#general', `!register ${conn.config.skills}`)
@@ -672,6 +683,10 @@ pool.onUserlist = (conn, event) => {
     st.pendingNames.delete(ch)
     pending.resolve(event.users.map((u) => u.nick))
   }
+}
+
+pool.onChannelModes = (conn, event) => {
+  applyChannelModes(getState(conn.config.host, conn.config.port).inviteOnly, event.channel, event.modes, event.full)
 }
 
 pool.onTopic = (conn, event) => {
