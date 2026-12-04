@@ -11,7 +11,7 @@
 import IRC from 'irc-framework'
 import wsTransport from 'irc-framework/src/transports/websocket.js'
 import { attachMultiline } from './multiline'
-import { parseChanServInfoLine } from './human'
+import { chanServInfoReader, PENDING } from './human'
 
 export interface ConnectionConfig {
   host: string
@@ -362,8 +362,9 @@ export class ConnectionPool {
   /**
    * Ask ChanServ who founded `channel` (`INFO #chan`). Resolves the founder ACCOUNT, null when
    * ChanServ says the channel is not registered, undefined when nothing usable came back in time.
-   * Never rejects. Lookups on one connection run one at a time: ChanServ's NOTICE lines don't
-   * name the channel they answer, so two INFOs in flight could be read crosswise.
+   * Never rejects. Lookups on one connection run one at a time, and a Founder line counts only after
+   * the header naming this channel (chanServInfoReader), so a late answer to a timed-out INFO is
+   * never read as the answer for the next one.
    */
   chanServFounder(conn: Connection, channel: string, timeoutMs = 5_000): Promise<string | null | undefined> {
     const key = normalizeKey(conn.config.host, conn.config.port)
@@ -376,10 +377,11 @@ export class ConnectionPool {
         conn.client.removeListener('notice', onNotice)
         resolve(value)
       }
+      const read = chanServInfoReader(channel)
       const onNotice = (event: { nick?: string; message?: string }) => {
         if (!/^chanserv$/i.test(event?.nick ?? '')) return
-        const v = parseChanServInfoLine(event.message ?? '')
-        if (v !== undefined) finish(v)
+        const v = read(event.message ?? '')
+        if (v !== PENDING) finish(v)
       }
       const timer = setTimeout(() => finish(undefined), timeoutMs)
       conn.client.on('notice', onNotice)

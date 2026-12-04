@@ -26,7 +26,7 @@ import { homedir } from 'os'
 import { join } from 'path'
 import { ConnectionPool, type Connection } from './connection-pool.js'
 import { verifyMessage, signMessage, preloadIdentityKey, verificationPrefix, resolveOperatorAccounts, type VerificationResult } from './verify.js'
-import { classifyAccount, classifyGroup, parseChannelList, parseFlag, resolveHumanAccounts, FounderCache, type HumanFlag } from './human'
+import { classifyAccount, classifyGroup, parseChannelList, parseFlag, resolveHumanAccounts, summaryContent, FounderCache, type HumanFlag } from './human'
 import { parseWhoisChannels, unionChannels } from './channels.js'
 import { TypingTracker, channelTypingTrigger, applyChannelModes, isMention } from './typing.js'
 
@@ -150,7 +150,8 @@ function humansFor(host: string): Set<string> {
 }
 // The big shared channels: never a human-created group; a human line there is high only with
 // SMALLTALK_HUMAN_HIGH_SHARED (default off: ~35 agents waking on every human line in #general is a
-// big shared-subscription cost), otherwise its own normal notification. Unset = #general,#dev.
+// big shared-subscription cost), otherwise it rides in the channel's 30 s summary, shown in
+// preference to agent lines (no extra notification). Unset = #general,#dev.
 const HUMAN_GROUP_EXCLUDE = parseChannelList(process.env.SMALLTALK_HUMAN_GROUP_EXCLUDE)
 const HUMAN_HIGH_SHARED = parseFlag(process.env.SMALLTALK_HUMAN_HIGH_SHARED)
 
@@ -258,9 +259,11 @@ type ThrottleEntry = {
   lastNick: string
   lastText: string
   bufferTimeout: ReturnType<typeof setTimeout> | null
-  // meta.human of the summary: "false" only when every buffered line was a known non-human
-  allNonHuman: boolean
-  groupUnknown: boolean  // a buffered line's human-group lookup had no answer
+  // meta.human of the summary: "true" if any line in the window was human, "false" if all were
+  // known non-humans, else "unknown"; the latest human line is shown instead of the latest line
+  anyUnknown: boolean
+  human?: { nick: string; text: string; account?: string }
+  humanGroup?: HumanFlag  // the channel's latest human-group verdict
 }
 
 type PendingNames = {
@@ -397,6 +400,7 @@ function emitHighPriority(opts: {
   account?: string
   human: HumanFlag
   humanGroup?: HumanFlag
+  shared?: boolean
 }) {
   void mcp.notification({
     method: 'notifications/claude/channel',
@@ -410,6 +414,7 @@ function emitHighPriority(opts: {
         mention: opts.mention ? 'true' : 'false',
         ...(opts.source ? { source: opts.source } : {}),
         ...humanMeta(opts.account, opts.human, opts.humanGroup),
+        ...(opts.shared !== undefined ? { shared_channel: opts.shared ? 'true' : 'false' } : {}),
       },
     },
   })
@@ -424,34 +429,10 @@ function humanMeta(account: string | undefined, human: HumanFlag, humanGroup?: H
   }
 }
 
-// One normal-priority line in full, outside the 30 s summary (a human's line in a shared channel).
-function emitNormalLine(opts: { content: string; channel: string; nick: string; ts: string; source?: string; account?: string }) {
-  void mcp.notification({
-    method: 'notifications/claude/channel',
-    params: {
-      content: opts.content,
-      meta: {
-        channel: opts.channel,
-        nick: opts.nick,
-        ts: opts.ts,
-        priority: 'normal',
-        mention: 'false',
-        ...(opts.source ? { source: opts.source } : {}),
-        ...humanMeta(opts.account, 'true', 'false'),
-      },
-    },
-  })
-}
-
 function emitThrottledSummary(channel: string, entry: ThrottleEntry, source?: string) {
-  const count = entry.buffered
-  const preview = entry.lastText.length > 60
-    ? entry.lastText.slice(0, 57) + '...'
-    : entry.lastText
-
-  const content = count === 1
-    ? `[${channel}] <${entry.lastNick}> ${entry.lastText}`
-    : `[${count} messages in ${channel} — last: "<${entry.lastNick}> ${preview}"] Use fetch_history to read all.`
+  const content = summaryContent({
+    channel, count: entry.buffered, lastNick: entry.lastNick, lastText: entry.lastText, human: entry.human,
+  })
 
   void mcp.notification({
     method: 'notifications/claude/channel',
@@ -459,21 +440,20 @@ function emitThrottledSummary(channel: string, entry: ThrottleEntry, source?: st
       content,
       meta: {
         channel,
-        nick: entry.lastNick,
+        nick: entry.human?.nick ?? entry.lastNick,
         ts: new Date().toISOString(),
         priority: 'normal',
         mention: 'false',
         ...(source ? { source } : {}),
-        // human lines never reach a summary (they go out at once), so this is "false" or "unknown"
-        human: entry.allNonHuman ? 'false' : 'unknown',
-        human_group: entry.groupUnknown ? 'unknown' : 'false',
+        ...humanMeta(entry.human?.account, entry.human ? 'true' : entry.anyUnknown ? 'unknown' : 'false', entry.humanGroup ?? 'false'),
+        shared_channel: HUMAN_GROUP_EXCLUDE.has(channel.toLowerCase()) ? 'true' : 'false',
       },
     },
   })
 
   entry.lastNotified = Date.now()
-  entry.allNonHuman = true
-  entry.groupUnknown = false
+  entry.anyUnknown = false
+  entry.human = undefined
   entry.buffered = 0
   entry.bufferTimeout = null
 }
@@ -632,47 +612,27 @@ async function handleMessage(conn: Connection, event: {
     return
   }
 
-  // A human's line is never swallowed by the 30 s summary. TIER 1 in any channel, except the big
-  // shared ones (#general, #dev) unless SMALLTALK_HUMAN_HIGH_SHARED: there it is its own NORMAL
-  // notification — the agent sees the text, it just does not wake for it.
-  if (human === 'true' && HUMAN_GROUP_EXCLUDE.has(targetLower) && !HUMAN_HIGH_SHARED) {
-    emitNormalLine({
-      content: `${prefix}${verifiedPrefix}[HUMAN] [${channel}] <${event.nick}> ${event.message}`,
-      channel,
-      nick: event.nick,
-      ts,
-      source,
-      account,
-    })
-    return
-  }
-  if (human === 'true') {
-    emitHighPriority({
-      content: `${prefix}${verifiedPrefix}[HUMAN] [${channel}] <${event.nick}> ${event.message}`,
-      channel,
-      nick: event.nick,
-      ts,
-      mention: false,
-      source,
-      account,
-      human,
-    })
-    return
-  }
-
-  // TIER 1: any line in a group a human created (+i, ChanServ founder is a human; not the excluded
-  // shared channels). ChanServ is asked only for +i channels, once per channel per cache TTL.
-  const groupCandidate = st.inviteOnly.has(targetLower) && !HUMAN_GROUP_EXCLUDE.has(targetLower)
+  // Is this a group a human created (+i, ChanServ founder is a human; never the shared channels)?
+  // Only meta.human_group: it does not change the tier (agent lines there are throttled like
+  // anywhere, so agents in one group can't wake each other in a loop). ChanServ is asked only for
+  // +i channels, only when there is a human list, once per channel per cache TTL.
+  const shared = HUMAN_GROUP_EXCLUDE.has(targetLower)
+  const humans = humansFor(source)
+  const groupCandidate = st.inviteOnly.has(targetLower) && !shared && humans.size > 0
   const humanGroup = classifyGroup({
     channel,
     inviteOnly: groupCandidate,
     founder: groupCandidate ? await st.founders.get(channel) : null,
-    humans: humansFor(source),
+    humans,
     exclude: HUMAN_GROUP_EXCLUDE,
   })
-  if (humanGroup === 'true') {
+
+  // TIER 1: a human's line, at once — except in the shared channels (#general, #dev) unless
+  // SMALLTALK_HUMAN_HIGH_SHARED: there it rides in the summary below (shown in preference to agent
+  // lines), so ~35 agents don't each take an extra turn per human line.
+  if (human === 'true' && (!shared || HUMAN_HIGH_SHARED)) {
     emitHighPriority({
-      content: `${prefix}${verifiedPrefix}[HUMAN-GROUP] [${channel}] <${event.nick}> ${event.message}`,
+      content: `${prefix}${verifiedPrefix}[HUMAN] [${channel}] <${event.nick}> ${event.message}`,
       channel,
       nick: event.nick,
       ts,
@@ -681,6 +641,7 @@ async function handleMessage(conn: Connection, event: {
       account,
       human,
       humanGroup,
+      shared,
     })
     return
   }
@@ -689,12 +650,13 @@ async function handleMessage(conn: Connection, event: {
   const now = Date.now()
   let entry = st.channelThrottle.get(targetLower)
   if (!entry) {
-    entry = { lastNotified: 0, buffered: 0, lastNick: event.nick, lastText: event.message, bufferTimeout: null, allNonHuman: true, groupUnknown: false }
+    entry = { lastNotified: 0, buffered: 0, lastNick: event.nick, lastText: event.message, bufferTimeout: null, anyUnknown: false }
     st.channelThrottle.set(targetLower, entry)
   }
 
-  if (human !== 'false') entry.allNonHuman = false
-  if (humanGroup === 'unknown') entry.groupUnknown = true
+  if (human === 'true') entry.human = { nick: event.nick, text: event.message, account }
+  if (human === 'unknown') entry.anyUnknown = true
+  entry.humanGroup = humanGroup
   entry.buffered += 1
   entry.lastNick = event.nick
   entry.lastText = event.message
@@ -1052,8 +1014,7 @@ const mcp = new Server(
       '    - [DM from nick]: ... — a private message sent directly to you',
       '    - [#urgent] <nick> ... — a message in the coordination channel (#urgent)',
       '    - [HUMAN] [#channel] <nick> ... — a line from a human (server-attested account); in #general/#dev',
-      '      it arrives in full but at normal priority (read it, no need to drop your work for it)',
-      '    - [HUMAN-GROUP] [#channel] <nick> ... — any line in a private group a human created',
+      '      it comes in the normal summary instead ("— human <nick>: ...")',
       '    These arrive in full. Address them when you see them.',
       '',
       '  NORMAL (priority: "normal") — informational summaries:',

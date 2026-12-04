@@ -9,11 +9,12 @@
  * Accounts: hagent (the plugin), hhuman (a human: on HANZA_OPERATOR_ACCOUNTS), hbot (another agent).
  * hhuman is HUMAN (SMALLTALK_HUMAN_ACCOUNTS) but not an operator (HANZA_OPERATOR_ACCOUNTS="").
  * Checks, through the real plugin over MCP stdio:
- *   1. #general: hhuman then hbot within 30 s -> hhuman's line is its own NORMAL notification in
- *      full ([HUMAN], meta.human true, meta.account), not folded into hbot's throttled summary;
- *      with SMALLTALK_HUMAN_HIGH_SHARED=1 it is HIGH. A human line in a non-shared channel is HIGH.
- *   2. #hgrp: +is, registered with ChanServ by hhuman -> hbot's line is HIGH ([HUMAN-GROUP]).
- *   3. #bgrp: +is, registered by hbot -> hbot's line stays normal.
+ *   1. #general: hhuman's line inside a 30 s window rides in the summary, which shows it in
+ *      preference to hbot's later line (meta.human true) — no extra notification; with
+ *      SMALLTALK_HUMAN_HIGH_SHARED=1 it is HIGH. A human line in a non-shared channel is HIGH.
+ *   2. #hgrp: +is, registered with ChanServ by hhuman -> hhuman's line HIGH; hbot's line normal
+ *      (agents don't wake each other) with meta.human_group true; hbot's mention of hagent HIGH.
+ *   3. #bgrp: +is, registered by hbot -> hbot's line normal, meta.human_group false.
  *   4. A DM from hhuman carries meta.human true, unchanged [DM from ...] content, no [verified-operator].
  * The plugin runs with HOME set to a temp dir: it must never read or write the real
  * ~/.claude/channels/smalltalk (.env, joined-channels.json).
@@ -116,29 +117,42 @@ async function main() {
   await bot.waitFor(new RegExp(`:hagent!\\S+ JOIN :?${BGRP}`), 8000)
   await sleep(2000)
 
+  // #general: an agent line opens the 30 s window (sent at once), then human + agent lines are buffered
+  bot.send('PRIVMSG #general :bot opens the window')
+  await sleep(500)
   human.send('PRIVMSG #general :human line in general')
   await sleep(300)
   bot.send('PRIVMSG #general :bot line in general')
+  // groups: agent lines throttled (first line in a channel goes out at once, normal), human lines high
   bot.send(`PRIVMSG ${HGRP} :bot line in a human group`)
+  await sleep(300)
+  bot.send(`PRIVMSG ${HGRP} :hagent: bot mentions the agent`)
+  human.send(`PRIVMSG ${HGRP} :human line in a human group`)
   bot.send(`PRIVMSG ${BGRP} :bot line in a bot group`)
   await sleep(300)
   human.send(`PRIVMSG ${BGRP} :human line in a bot group`)
   human.send('PRIVMSG hagent :human dm')
-  await sleep(3000)
+  console.log('  (waiting for the 30 s #general summary)')
+  await sleep(33_000)
 
   if (process.env.DEBUG_NOTES) console.log(JSON.stringify(p.notes, null, 1))
   let find = (s: string) => p.notes.find((n) => String(n.content).includes(s))
-  const h = find('human line in general')
-  ok('shared channel, flag off: human line is its OWN normal notification, full text',
-    h?.meta?.priority === 'normal' && String(h?.content).endsWith('[HUMAN] [#general] <hhuman> human line in general'), JSON.stringify(h))
-  ok('human line meta.human=true, meta.account=hhuman', h?.meta?.human === 'true' && h?.meta?.account === 'hhuman', JSON.stringify(h?.meta))
-  const b = find('bot line in general')
-  ok('agent line in #general stays normal (summary)', b?.meta?.priority === 'normal' && b?.meta?.human === 'false', JSON.stringify(b))
-  ok('human line is not swallowed into that summary', b !== h && !String(b?.content).includes('human line'), JSON.stringify(b))
+  const inGeneral = p.notes.filter((n) => n.meta?.channel?.toLowerCase() === '#general')
+  ok('#general: one immediate line + one summary, no extra notification for the human line',
+    inGeneral.length === 2, JSON.stringify(inGeneral.map((n) => n.content)))
+  const sum = find('messages in #general')
+  ok('shared channel, flag off: the summary shows the human line, normal priority',
+    sum?.meta?.priority === 'normal' && String(sum?.content).startsWith('[2 messages in #general — human hhuman: "human line in general"]'), JSON.stringify(sum))
+  ok('summary meta: human=true, account=hhuman, shared_channel=true',
+    sum?.meta?.human === 'true' && sum?.meta?.account === 'hhuman' && sum?.meta?.shared_channel === 'true', JSON.stringify(sum?.meta))
+  const hg = find('human line in a human group')
+  ok('human line in a human-founded group is high', hg?.meta?.priority === 'high' && String(hg?.content).includes(`[HUMAN] [${HGRP}] <hhuman>`) && hg?.meta?.human_group === 'true', JSON.stringify(hg))
+  const g = find('bot line in a human group')
+  ok('agent line in a human-founded group is NOT high (throttled), human_group=true', g?.meta?.priority === 'normal' && g?.meta?.human_group === 'true', JSON.stringify(g))
+  const gm = find('bot mentions the agent')
+  ok('a mention in that group is still high', gm?.meta?.priority === 'high' && String(gm?.content).includes('[MENTION]'), JSON.stringify(gm))
   const hb = find('human line in a bot group')
   ok('human line outside the shared channels is high', hb?.meta?.priority === 'high' && String(hb?.content).includes(`[HUMAN] [${BGRP}] <hhuman>`), JSON.stringify(hb))
-  const g = find('bot line in a human group')
-  ok('any line in a human-founded +i group is high', g?.meta?.priority === 'high' && String(g?.content).includes(`[HUMAN-GROUP] [${HGRP}] <hbot>`) && g?.meta?.human_group === 'true', JSON.stringify(g))
   const bg = find('bot line in a bot group')
   ok('a line in an agent-founded group stays normal', bg?.meta?.priority === 'normal' && bg?.meta?.human_group === 'false', JSON.stringify(bg))
   const dm = find('human dm')
@@ -155,7 +169,7 @@ async function main() {
   await sleep(2000)
   find = (s: string) => p.notes.find((n) => String(n.content).includes(s))
   const on = find('human line with the flag on')
-  ok('shared channel, flag on: human line is high', on?.meta?.priority === 'high' && String(on?.content).includes('[HUMAN] [#general] <hhuman>'), JSON.stringify(on))
+  ok('shared channel, flag on: human line is high', on?.meta?.priority === 'high' && String(on?.content).includes('[HUMAN] [#general] <hhuman>') && on?.meta?.shared_channel === 'true', JSON.stringify(on))
   await p.stop()
 
   human.close(); bot.close()

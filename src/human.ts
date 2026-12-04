@@ -1,7 +1,10 @@
 // Human tier: is this line from a human, and is this channel a group a human created?
 //
-// Rule (Jędrzej, 2026-12-04): a line from a HUMAN, and every line in a Talk group a human CREATED,
-// is delivered at once (priority high); agent chatter in shared channels stays throttled.
+// Rule (Jędrzej, 2026-12-04): a line from a HUMAN is delivered at once (priority high); agent
+// chatter stays throttled. Volume limits (review of #6): in the big shared channels a human line
+// rides in the 30 s summary unless SMALLTALK_HUMAN_HIGH_SHARED; in a group a human created, agent
+// lines stay throttled too (agents there must not wake each other in a loop) — the group verdict
+// is reported in meta.human_group, it does not change the tier.
 //
 // "Human" is decided from data the server attests, never from the nick:
 //   - the `account` server tag (account-tag cap; ergo sets it after SASL, a client cannot) and
@@ -17,15 +20,17 @@
 // "Group a human created" = an invite-only (+i) channel whose ChanServ founder (ergo names the
 // founder by ACCOUNT) is a human. Talk's "Nowa grupa" makes exactly that: +i +s, registered with
 // ChanServ by the creating user. Big shared channels are excluded by config even if a human
-// registered them.
+// registered them. ChanServ is asked only when there is a human list for the server.
 //
 // Kept out of server.ts so it can be unit-tested (server.ts can't be imported from a test).
 
 import { ASCII_IRC_NAME, parseOperatorAccounts, HANZA_IRC_HOST } from './verify'
 
 /**
- * Human accounts used when SMALLTALK_HUMAN_ACCOUNTS is NOT set — and ONLY on the Hanza ergo: a
- * mirror of Talk's ALLOWED_ACCOUNTS (hanza-chat-talk deploy/values.yaml). Priority only, see above.
+ * Human accounts used when SMALLTALK_HUMAN_ACCOUNTS is NOT set — and ONLY on the Hanza ergo.
+ * A COPY of Talk's login list: repo hanza-chat-talk, file deploy/values.yaml, key env.ALLOWED_ACCOUNTS
+ * (same comma format, so the line can be pasted as is). Copied 2026-12-04 from hanza-chat-talk main;
+ * when Talk's list changes, update this line or set SMALLTALK_HUMAN_ACCOUNTS. Priority only, see above.
  */
 export const DEFAULT_HUMAN_ACCOUNTS = 'jedrzej,gosia,Michal,michalf,balor,kacper,daniel'
 
@@ -78,6 +83,29 @@ export function parseChannelList(raw: string | undefined): Set<string> {
  */
 export type Founder = string | null | undefined
 
+/**
+ * Content of a channel's 30 s summary. A human's line in the window is shown in preference to the
+ * latest agent line (a human line lands here only in a shared channel with SMALLTALK_HUMAN_HIGH_SHARED
+ * off), so the agent sees it at the cost of the one summary it gets anyway.
+ */
+export function summaryContent(o: {
+  channel: string
+  count: number
+  lastNick: string
+  lastText: string
+  human?: { nick: string; text: string }
+}): string {
+  const cut = (t: string, n: number) => (t.length > n ? t.slice(0, n - 3) + '...' : t)
+  if (o.human) {
+    return o.count === 1
+      ? `[HUMAN] [${o.channel}] <${o.human.nick}> ${o.human.text}`
+      : `[${o.count} messages in ${o.channel} — human ${o.human.nick}: "${cut(o.human.text, 400)}"] Use fetch_history to read all.`
+  }
+  return o.count === 1
+    ? `[${o.channel}] <${o.lastNick}> ${o.lastText}`
+    : `[${o.count} messages in ${o.channel} — last: "<${o.lastNick}> ${cut(o.lastText, 60)}"] Use fetch_history to read all.`
+}
+
 /** Is `channel` a group a human created? */
 export function classifyGroup(opts: {
   channel: string
@@ -93,16 +121,29 @@ export function classifyGroup(opts: {
   return classifyAccount(opts.founder, opts.humans)
 }
 
+export const PENDING = Symbol('pending')
+
 /**
- * One NOTICE line from ChanServ in answer to `INFO #chan` (ergo, English):
- *   "Channel #x is registered" / "Founder: <account>" / "Registered at: ..." / "That channel is not registered".
- * Returns the founder account, null for "not registered", undefined for any other line.
+ * Reads ChanServ's NOTICE lines in answer to `INFO <channel>` (ergo, English):
+ *   "Channel #x is registered" / "Founder: <account>" / "Registered at: ..." — or "Channel #x is not registered".
+ * Returns the founder, null for "not registered", PENDING for anything else. A Founder line counts
+ * only right after the header naming THIS channel, so a late answer to an earlier, timed-out INFO
+ * (its own header names its own channel) is never attributed to this one.
  */
-export function parseChanServInfoLine(line: string): Founder {
-  const m = /^Founder:\s*(\S+)\s*$/i.exec(line.trim())
-  if (m) return m[1]
-  if (/not registered/i.test(line)) return null
-  return undefined
+export function chanServInfoReader(channel: string): (line: string) => Founder | typeof PENDING {
+  const want = channel.toLowerCase()
+  let mine = false
+  return (line: string) => {
+    const t = line.trim()
+    const h = /^Channel\s+(\S+)\s+is\s+(not\s+)?registered\b/i.exec(t)
+    if (h) {
+      mine = h[1].toLowerCase() === want
+      return mine && h[2] ? null : PENDING
+    }
+    const f = /^Founder:\s*(\S+)\s*$/i.exec(t)
+    if (f && mine) return f[1]
+    return PENDING
+  }
 }
 
 /**
