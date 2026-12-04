@@ -29,7 +29,7 @@ import { verifyMessage, signMessage, preloadIdentityKey, verificationPrefix, res
 import { classifyAccount, parseChannelList, parseFlag, resolveHumanAccounts, summaryContent, type HumanFlag } from './human'
 import { parseWhoisChannels, unionChannels } from './channels.js'
 import { TypingTracker, channelTypingTrigger, applyChannelModes, isMention } from './typing.js'
-import { loadDmState, saveDmState, markDelivered, runDmReplay, REPLAY_MARKER, type DmState, type DmMessage } from './dm-replay.js'
+import { loadDmState, saveDmState, markDelivered, runDmReplay, acquireLock, releaseLock, REPLAY_MARKER, type DmState, type DmMessage } from './dm-replay.js'
 
 // ---------------------------------------------------------------------------
 // Config
@@ -78,6 +78,7 @@ const CHANNELS_FILE = join(STATE_DIR, 'joined-channels.json')
 // Last delivered DM (timestamp + recent msgids) per server+account, for DM replay after a
 // reconnect/restart — see dm-replay.ts.
 const DM_STATE_FILE = join(STATE_DIR, 'dm-replay.json')
+const DM_LOCK_FILE = DM_STATE_FILE + '.lock'
 
 function loadPersistedChannels(key: string): string[] {
   try {
@@ -701,6 +702,7 @@ function dmStateFor(conn: Connection): DmState {
 }
 
 function saveDmStateFor(conn: Connection, state: DmState): void {
+  if (!dmLockHeld) return  // another process owns the file (see holdDmLock)
   try {
     saveDmState(DM_STATE_FILE, dmStateKey(conn), state)
   } catch (e) {
@@ -710,8 +712,12 @@ function saveDmStateFor(conn: Connection, state: DmState): void {
 
 const DM_REPLAY_QUERY_TIMEOUT_MS = 10_000
 
-/** CHATHISTORY TARGETS -> DM correspondents (channels dropped) with their latest timestamp. */
-function chathistoryTargets(conn: Connection, since: string, until: string): Promise<Array<{ nick: string; ts: string }>> {
+// TARGETS needs two timestamps (ergo rejects `*`); a far-future end instead of our clock, so a
+// skewed local clock can't cut off correspondents.
+const TARGETS_END = '2999-01-01T00:00:00.000Z'
+
+/** One page of CHATHISTORY TARGETS (oldest-active first) -> DM correspondents, channels dropped. */
+function chathistoryTargetsPage(conn: Connection, since: string, limit: number): Promise<{ targets: Array<{ nick: string; ts: string }>; rawCount: number }> {
   return new Promise((resolve, reject) => {
     const types = ['draft/chathistory-targets', 'chathistory-targets']
     const done = () => {
@@ -721,42 +727,81 @@ function chathistoryTargets(conn: Connection, since: string, until: string): Pro
     // irc-framework emits `batch start` once the whole batch is in, with its commands attached
     const onBatch = (event: { commands?: Array<{ command: string; params: string[] }> }) => {
       done()
-      const out: Array<{ nick: string; ts: string }> = []
+      const targets: Array<{ nick: string; ts: string }> = []
+      let rawCount = 0
       for (const c of event.commands ?? []) {
         if (c.command.toUpperCase() !== 'CHATHISTORY' || (c.params[0] ?? '').toUpperCase() !== 'TARGETS') continue
+        rawCount++
         const nick = c.params[1] ?? ''
         if (!nick || /^[#&]/.test(nick)) continue  // DMs only
-        out.push({ nick, ts: c.params[2] ?? '' })
+        targets.push({ nick, ts: c.params[2] ?? '' })
       }
-      resolve(out)
+      resolve({ targets, rawCount })
     }
     const timer = setTimeout(() => { done(); reject(new Error('CHATHISTORY TARGETS timed out')) }, DM_REPLAY_QUERY_TIMEOUT_MS)
     for (const t of types) conn.client.on(`batch start ${t}`, onBatch)
-    conn.client.raw(`CHATHISTORY TARGETS timestamp=${since} timestamp=${until} 50`)
+    conn.client.raw(`CHATHISTORY TARGETS timestamp=${since} timestamp=${TARGETS_END} ${limit}`)
   })
 }
 
-/** CHATHISTORY AFTER <nick>, collected through the same pendingHistory path as fetch_history. */
-function chathistoryAfter(conn: Connection, nick: string, since: string, limit: number): Promise<DmMessage[]> {
+/**
+ * CHATHISTORY LATEST <nick> timestamp=<since> <limit>: the NEWEST `limit` DMs after `since` (AFTER
+ * would return the oldest), collected through the same pendingHistory path as fetch_history.
+ */
+function chathistoryLatest(conn: Connection, nick: string, since: string, limit: number): Promise<DmMessage[]> {
   const st = getState(conn.config.host, conn.config.port)
   const historyKey = `dm:${nick.toLowerCase()}`
   if (st.pendingHistory.has(historyKey)) return Promise.reject(new Error(`a history query for ${nick} is already pending`))
   return new Promise<HistoryMessage[]>((resolve, reject) => {
     const timer = setTimeout(() => {
       st.pendingHistory.delete(historyKey)
-      reject(new Error('CHATHISTORY AFTER timed out'))
+      reject(new Error('CHATHISTORY LATEST timed out'))
     }, DM_REPLAY_QUERY_TIMEOUT_MS)
     st.pendingHistory.set(historyKey, { batchId: null, messages: [], resolve, reject, timer })
-    conn.client.raw(`CHATHISTORY AFTER ${nick} timestamp=${since} ${limit}`)
+    conn.client.raw(`CHATHISTORY LATEST ${nick} timestamp=${since} ${limit}`)
   }).then((msgs) => msgs.map((m) => ({ ...m, ts: m.tags?.time ?? m.ts })))  // server time, see the live DM path
+}
+
+// One writer of the DM state per HOME: see acquireLock in dm-replay.ts. Re-tried on every
+// registration, so a holder that died hands over at our next reconnect.
+let dmLockHeld = false
+function holdDmLock(): boolean {
+  if (dmLockHeld) return true
+  try {
+    dmLockHeld = acquireLock(DM_LOCK_FILE)
+  } catch (e) {
+    process.stderr.write(`smalltalk: WARNING DM replay lock failed: ${e}\n`)
+  }
+  if (!dmLockHeld) {
+    let holder = '?'
+    try { holder = readFileSync(DM_LOCK_FILE, 'utf8').split(' ')[0] } catch {}
+    process.stderr.write(`smalltalk: DM replay state is locked by another plugin process (pid ${holder}) — no replay, state not written\n`)
+  }
+  return dmLockHeld
 }
 
 async function replayMissedDms(conn: Connection): Promise<void> {
   const st = getState(conn.config.host, conn.config.port)
-  // Snapshot synchronously at REGISTERED, before any live DM of this session can move lastTs.
-  if (st.dm === undefined) st.dm = loadDmState(DM_STATE_FILE, dmStateKey(conn))
-  if (!st.dmReplayRunning || st.dmReplaySince === undefined) st.dmReplaySince = st.dm?.lastTs
+  // already running: run once more after it, from the same resume point (msgid dedup)
   if (st.dmReplayRunning) { st.dmReplayAgain = true; return }
+  const wasHeld = dmLockHeld
+  if (!holdDmLock()) {
+    logConnEvent(`DM_REPLAY_LOCKED nick=${conn.config.nick} host=${conn.config.host}:${conn.config.port}`)
+    return
+  }
+  // Just got the lock (start, or the previous holder died): the file is the truth, keep the ids
+  // of DMs this process already delivered live.
+  if (!wasHeld || st.dm === undefined) {
+    const disk = loadDmState(DM_STATE_FILE, dmStateKey(conn))
+    if (disk) {
+      for (const k of st.dm?.delivered ?? []) if (!disk.delivered.includes(k)) disk.delivered.push(k)
+      st.dm = disk
+    } else if (st.dm === undefined) {
+      st.dm = null
+    }
+  }
+  // Snapshot synchronously at REGISTERED, before any live DM of this session can move lastTs.
+  st.dmReplaySince = st.dm?.lastTs
   st.dmReplayRunning = true
   try {
     do {
@@ -768,8 +813,8 @@ async function replayMissedDms(conn: Connection): Promise<void> {
         sinceTs,
         myNicks: [conn.config.nick, currentNick(conn)],
         nowMs: Date.now(),
-        listTargets: (a, b) => chathistoryTargets(conn, a, b),
-        fetchAfter: (n, since, limit) => chathistoryAfter(conn, n, since, limit),
+        listTargetsPage: (since, limit) => chathistoryTargetsPage(conn, since, limit),
+        fetchLatest: (n, since, limit) => chathistoryLatest(conn, n, since, limit),
         deliver: (m) => emitDm(conn, m, currentNick(conn), true),
         notice: (text) => emitHighPriority({
           content: `${serverPrefix(conn)}${text}`, channel: 'dm', nick: '*', ts: new Date().toISOString(),
@@ -1667,6 +1712,7 @@ await mcp.connect(transport)
 
 function shutdown(signal: string) {
   process.stderr.write(`smalltalk channel: received ${signal}, disconnecting...\n`)
+  if (dmLockHeld) releaseLock(DM_LOCK_FILE)
   for (const conn of pool.getAll()) {
     try { conn.client.quit('Claude Code shutting down') } catch {}
   }
@@ -1675,6 +1721,11 @@ function shutdown(signal: string) {
 
 process.on('SIGTERM', () => shutdown('SIGTERM'))
 process.on('SIGINT',  () => shutdown('SIGINT'))
+// MCP client gone (stdin EOF): exit instead of living on as an orphan that keeps consuming DMs
+// nobody will see — and holding the DM replay state.
+process.stdin.on('end', () => shutdown('stdin EOF'))
+process.stdin.on('close', () => shutdown('stdin closed'))
+process.on('exit', () => { if (dmLockHeld) releaseLock(DM_LOCK_FILE) })
 
 process.on('uncaughtException', (err: Error) => {
   process.stderr.write(`smalltalk channel: uncaught error: ${err.message}\n`)

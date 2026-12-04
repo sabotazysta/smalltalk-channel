@@ -14,6 +14,8 @@
  *   3. DMs sent while the plugin is down are delivered after the restart, once, in order, with
  *      meta.replayed=true and the [missed while offline] prefix; the live DM is not repeated
  *   4. two more restarts with no new DMs deliver nothing (no duplicates)
+ *   5. single writer: a second plugin process on the same HOME finds the state locked and does not
+ *      replay; when the MCP client closes the first one's stdin it exits (no orphan) and frees the lock
  */
 
 import { spawn } from 'child_process'
@@ -77,6 +79,7 @@ function ok(name: string, cond: boolean, detail = '') {
 const HOME = mkdtempSync(join(tmpdir(), 'stc-dmreplay-'))
 const CONN_LOG = join(HOME, 'workspace', '.irc-connection-events.log')
 const STATE = join(HOME, '.claude', 'channels', 'smalltalk', 'dm-replay.json')
+const lockedRuns = () => existsSync(CONN_LOG) ? readFileSync(CONN_LOG, 'utf8').split('\n').filter((l) => l.includes(' DM_REPLAY_LOCKED ')) : []
 const replayRuns = () => existsSync(CONN_LOG) ? readFileSync(CONN_LOG, 'utf8').split('\n').filter((l) => l.includes(' DM_REPLAY ')) : []
 
 async function main() {
@@ -138,6 +141,22 @@ async function main() {
     await p.stop(); await sleep(1500)
   }
 
+  // ---- 5. single writer + exit on stdin EOF ------------------------------------------------------
+  const p1 = await startPlugin(5)
+  const lockFile = STATE + '.lock'
+  ok('the running plugin holds the lock', existsSync(lockFile) && readFileSync(lockFile, 'utf8').startsWith(`${p1.pid} `), existsSync(lockFile) ? readFileSync(lockFile, 'utf8') : 'no lock file')
+  const lockedBefore = lockedRuns().length
+  const p2 = await startPlugin(5, false)
+  const end = Date.now() + 15_000
+  while (lockedRuns().length === lockedBefore && Date.now() < end) await sleep(100)
+  ok('a second process on the same HOME finds the state locked and does not replay',
+    lockedRuns().length === lockedBefore + 1 && replayRuns().length === 5 && /locked by another plugin process \(pid \d+\)/.test(p2.err()), p2.err().slice(-300))
+  const t0 = Date.now()
+  p1.closeStdin()
+  const exited = await Promise.race([p1.exited.then(() => true), sleep(8000).then(() => false)])
+  ok(`stdin EOF: the plugin exits (${Date.now() - t0} ms) and frees the lock`, exited && !existsSync(lockFile), `exited=${exited} lock=${existsSync(lockFile)}`)
+  await p2.stop()
+
   sender.close()
   console.log(`\n${passed} passed, ${failed} failed`)
   if (failed) { console.log('--- plugin stderr ---\n' + lastErr.split('\n').slice(-30).join('\n')); process.exit(1) }
@@ -146,7 +165,7 @@ async function main() {
 
 let lastErr = ''
 /** The real plugin over MCP stdio (shared HOME); resolves once its DM replay pass `n` has run. */
-async function startPlugin(n: number) {
+async function startPlugin(n: number, waitForReplay = true) {
   const proc = spawn('bun', ['run', SERVER_PATH], {
     env: {
       PATH: process.env.PATH ?? '', HOME,
@@ -164,14 +183,18 @@ async function startPlugin(n: number) {
     for (const l of ls) { try { const j = JSON.parse(l); if (j.method === 'notifications/claude/channel') notes.push(j.params) } catch {} }
   })
   lastErr = ''
-  proc.stderr.on('data', (d: Buffer) => { lastErr += d.toString() })
+  let err = ''
+  proc.stderr.on('data', (d: Buffer) => { lastErr += d.toString(); err += d.toString() })
+  const exited = new Promise<void>((r) => proc.on('exit', () => r()))
   proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 't', version: '0' } } }) + '\n')
   const stop = () => new Promise<void>((r) => { proc.on('close', () => r()); proc.kill('SIGTERM'); setTimeout(r, 3000) })
+  const handle = { notes, stop, pid: proc.pid, exited, err: () => err, closeStdin: () => proc.stdin.end() }
+  if (!waitForReplay) return handle
   const end = Date.now() + 20_000
   while (replayRuns().length < n && Date.now() < end) await sleep(100)
   if (replayRuns().length < n) throw new Error(`replay pass ${n} never ran; stderr:\n${lastErr}`)
   await sleep(1000)  // let the (async) deliveries flush to stdout
-  return { notes, stop }
+  return handle
 }
 
 main().catch((e) => { console.error(e); process.exit(1) })

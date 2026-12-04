@@ -1,11 +1,11 @@
 // DM replay after reconnect (dm-replay.ts). Run: bun test src/tests/dm-replay.test.ts
 import { test, expect, describe } from 'bun:test'
-import { mkdtempSync, statSync, readFileSync } from 'fs'
+import { mkdtempSync, statSync, readFileSync, existsSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import {
-  loadDmState, saveDmState, markDelivered, planReplay, runDmReplay, summaryNotice,
-  DM_REPLAY_MAX_AGE_MS, DM_REPLAY_FETCH_LIMIT, REPLAY_MARKER, type DmState, type DmMessage,
+  loadDmState, saveDmState, markDelivered, planReplay, runDmReplay, summaryNotice, acquireLock, releaseLock,
+  DM_REPLAY_MAX_AGE_MS, DM_REPLAY_FETCH_LIMIT, DM_REPLAY_TARGET_PAGE, REPLAY_MARKER, type DmState, type DmMessage,
 } from '../dm-replay'
 
 const NOW = Date.parse('2026-12-04T18:00:00.000Z')
@@ -79,17 +79,29 @@ describe('planReplay', () => {
   })
 })
 
-function harness(state: DmState | null, convo: Record<string, DmMessage[]>, opts: { failFor?: string } = {}) {
-  const out = { delivered: [] as DmMessage[], notices: [] as string[], saved: [] as DmState[], afterCalls: [] as string[] }
+/**
+ * Fake server with ergo's semantics: TARGETS = correspondents whose latest message is after `since`,
+ * oldest-active first, at most `limit`; LATEST = the NEWEST `limit` messages after `since`, in order
+ * (truncates the OLDEST). Messages: chronological per conversation.
+ */
+function harness(state: DmState | null, convo: Record<string, DmMessage[]>, opts: { failFor?: string[]; failTargets?: boolean } = {}) {
+  const out = { delivered: [] as DmMessage[], notices: [] as string[], saved: [] as DmState[], calls: [] as string[], pages: 0 }
   const deps = {
     state, myNicks: ['agent'], nowMs: NOW,
-    listTargets: async (since: string) => Object.entries(convo)
-      .filter(([, ms]) => ms.length && Date.parse(ms[ms.length - 1].ts) > Date.parse(since))
-      .map(([nick, ms]) => ({ nick, ts: ms[ms.length - 1].ts })),
-    fetchAfter: async (nick: string, since: string, limit: number) => {
-      out.afterCalls.push(`${nick}@${since}`)
-      if (nick === opts.failFor) throw new Error('timeout')
-      return (convo[nick] ?? []).filter((m) => Date.parse(m.ts) > Date.parse(since)).slice(0, limit)
+    listTargetsPage: async (since: string, limit: number) => {
+      out.pages++
+      if (opts.failTargets) throw new Error('TARGETS timed out')
+      const all = Object.entries(convo)
+        .filter(([, ms]) => ms.length && Date.parse(ms[ms.length - 1].ts) > Date.parse(since))
+        .map(([nick, ms]) => ({ nick, ts: ms[ms.length - 1].ts }))
+        .sort((a, b) => Date.parse(a.ts) - Date.parse(b.ts))
+        .slice(0, limit)
+      return { targets: all, rawCount: all.length }
+    },
+    fetchLatest: async (nick: string, since: string, limit: number) => {
+      out.calls.push(`${nick}@${since}`)
+      if (opts.failFor?.includes(nick)) throw new Error('timeout')
+      return (convo[nick] ?? []).filter((m) => Date.parse(m.ts) > Date.parse(since)).slice(-limit)
     },
     deliver: (m: DmMessage) => { out.delivered.push(m) },
     notice: (t: string) => { out.notices.push(t) },
@@ -104,7 +116,7 @@ describe('runDmReplay', () => {
     const r = await runDmReplay(deps)
     expect(r.firstRun).toBe(true)
     expect(out.delivered).toEqual([])
-    expect(out.afterCalls).toEqual([])
+    expect(out.calls).toEqual([])
     expect(out.saved[0]).toEqual({ lastTs: iso(0), delivered: [] })
   })
   test('delivers the missed DMs once, in order; second pass delivers nothing', async () => {
@@ -122,8 +134,8 @@ describe('runDmReplay', () => {
     await runDmReplay(again.deps)
     expect(again.out.delivered).toEqual([])
   })
-  test('a live delivery that already happened is not repeated', async () => {
-    // the live DM raced the replay: it moved lastTs past the missed one; the REGISTERED snapshot wins
+  test('a live delivery racing the replay hides nothing and is not repeated', async () => {
+    // the live DM moved lastTs past the missed one; the REGISTERED snapshot wins
     const state: DmState = { lastTs: iso(60_000), delivered: [] }
     const sinceTs = state.lastTs
     markDelivered(state, msg('bob', 'live', 10_000, 'L'))
@@ -131,40 +143,96 @@ describe('runDmReplay', () => {
     await runDmReplay({ ...deps, sinceTs })
     expect(out.delivered.map((m) => m.text)).toEqual(['missed'])
   })
-  test('queries start before lastTs (overlap) and never before the age cutoff', async () => {
+  test('queries start just before lastTs and never before the age cutoff', async () => {
     const { deps, out } = harness({ lastTs: iso(60_000), delivered: [] }, { bob: [msg('bob', 'x', 1000, 'x')] })
     await runDmReplay(deps)
-    expect(out.afterCalls).toEqual([`bob@${iso(60_001)}`])
+    expect(out.calls).toEqual([`bob@${iso(60_001)}`])
     const old = harness({ lastTs: iso(3 * DM_REPLAY_MAX_AGE_MS), delivered: [] }, { bob: [msg('bob', 'x', 1000, 'x')] })
     await runDmReplay(old.deps)
-    expect(old.out.afterCalls).toEqual([`bob@${iso(DM_REPLAY_MAX_AGE_MS)}`])
+    expect(old.out.calls).toEqual([`bob@${iso(DM_REPLAY_MAX_AGE_MS)}`])
     expect(old.out.notices[0]).toContain('older than 24 h not replayed, from: bob')
   })
-  test('a failed conversation keeps lastTs (retried next time, no duplicates thanks to msgid)', async () => {
+  test('more than the fetch limit from one sender: the NEWEST are delivered, the dropped ones are older', async () => {
+    const n = DM_REPLAY_FETCH_LIMIT + 30
+    const msgs = Array.from({ length: n }, (_, i) => msg('bob', `m${i}`, 50_000 - i, `id${i}`))
     const state: DmState = { lastTs: iso(60_000), delivered: [] }
-    const convo = { bob: [msg('bob', 'b', 30_000, 'b')], amy: [msg('amy', 'a', 20_000, 'a')] }
-    const first = harness(state, convo, { failFor: 'amy' })
-    const r = await runDmReplay(first.deps)
-    expect(r.complete).toBe(false)
-    expect(first.out.delivered.map((m) => m.text)).toEqual(['b'])
-    expect(state.lastTs).toBe(iso(60_000))
-    const second = harness(state, convo)
-    await runDmReplay(second.deps)
-    expect(second.out.delivered.map((m) => m.text)).toEqual(['a'])
+    const { deps, out } = harness(state, { bob: msgs })
+    await runDmReplay(deps)
+    expect(out.delivered.length).toBe(50)
+    expect(out.delivered[0].text).toBe(`m${n - 50}`)
+    expect(out.delivered[49].text).toBe(`m${n - 1}`)  // the very newest is delivered
+    expect(out.notices.length).toBe(1)
+    expect(out.notices[0]).toContain('at least 50 older DM(s) not replayed')
+    expect(state.lastTs).toBe(msgs[n - 1].ts)  // nothing NEWER than lastTs went unfetched
+    const again = harness(state, { bob: [...msgs, msg('bob', 'after', 100, 'after')] })
+    await runDmReplay(again.deps)
+    expect(again.out.delivered.map((m) => m.text)).toEqual(['after'])
   })
-  test('over the cap: one notice first, then the newest 50', async () => {
-    const msgs = Array.from({ length: 70 }, (_, i) => msg('bob', `m${i}`, 10_000 - i, `id${i}`))
-    const { deps, out } = harness({ lastTs: iso(60_000), delivered: [] }, { bob: msgs })
+  test('over the cap across senders: one notice first, then the newest 50', async () => {
+    const msgs = Array.from({ length: 70 }, (_, i) => msg(i % 2 ? 'bob' : 'amy', `m${i}`, 10_000 - i, `id${i}`))
+    const convo = { amy: msgs.filter((m) => m.nick === 'amy'), bob: msgs.filter((m) => m.nick === 'bob') }
+    const { deps, out } = harness({ lastTs: iso(60_000), delivered: [] }, convo)
     await runDmReplay(deps)
     expect(out.notices.length).toBe(1)
     expect(out.notices[0]).toContain('20 older DM(s) not replayed')
-    expect(out.delivered.length).toBe(50)
-    expect(out.delivered[49].text).toBe('m69')
+    expect(out.notices[0]).not.toContain('at least')
+    expect(out.delivered.map((m) => m.text)).toEqual(msgs.slice(20).map((m) => m.text))
   })
-  test('a conversation at the fetch limit makes the count a lower bound', async () => {
-    const msgs = Array.from({ length: DM_REPLAY_FETCH_LIMIT + 5 }, (_, i) => msg('bob', `m${i}`, 50_000 - i, `id${i}`))
-    const { deps, out } = harness({ lastTs: iso(60_000), delivered: [] }, { bob: msgs })
+  test('a failed conversation is retried from its own point, even after lastTs moved on (live DM)', async () => {
+    const state: DmState = { lastTs: iso(60_000), delivered: [] }
+    const convo = { bob: [msg('bob', 'b', 30_000, 'b')], amy: [msg('amy', 'a', 20_000, 'a')] }
+    const first = harness(state, convo, { failFor: ['amy'] })
+    const r = await runDmReplay(first.deps)
+    expect(r.complete).toBe(false)
+    expect(first.out.delivered.map((m) => m.text)).toEqual(['b'])
+    expect(state.pending).toEqual({ amy: iso(60_000) })
+    // a live DM later in the session pushes lastTs past amy's message
+    markDelivered(state, msg('zed', 'live', 1_000, 'z'))
+    const second = harness(state, { ...convo, zed: [msg('zed', 'live', 1_000, 'z')] })
+    await runDmReplay(second.deps)
+    expect(second.out.delivered.map((m) => m.text)).toEqual(['a'])
+    expect(state.pending).toBeUndefined()
+  })
+  test('a failed TARGETS listing is retried from its point too', async () => {
+    const state: DmState = { lastTs: iso(60_000), delivered: [] }
+    const convo = { bob: [msg('bob', 'b', 30_000, 'b')] }
+    await runDmReplay(harness(state, convo, { failTargets: true }).deps)
+    expect(state.pending).toEqual({ '*': iso(60_000) })
+    markDelivered(state, msg('zed', 'live', 1_000, 'z'))
+    const second = harness(state, convo)
+    await runDmReplay(second.deps)
+    expect(second.out.delivered.map((m) => m.text)).toEqual(['b'])
+    expect(state.pending).toBeUndefined()
+  })
+  test('TARGETS is paginated: more correspondents than one page all get replayed', async () => {
+    const convo: Record<string, DmMessage[]> = {}
+    const total = DM_REPLAY_TARGET_PAGE * 2 + 7
+    for (let i = 0; i < total; i++) convo[`u${i}`] = [msg(`u${i}`, `hi ${i}`, 50_000 - i * 10, `x${i}`)]
+    const { deps, out } = harness({ lastTs: iso(60_000), delivered: [] }, convo)
     await runDmReplay(deps)
-    expect(out.notices[0]).toContain('at least 50 older')
+    expect(out.pages).toBe(3)
+    expect(new Set(out.calls.map((c) => c.split('@')[0])).size).toBe(total)
+    // capped at 50 delivered, the rest announced — but every conversation was looked at
+    expect(out.delivered.length).toBe(50)
+    expect(out.notices[0]).toContain(`${total - 50} older DM(s)`)
+  })
+})
+
+describe('single-writer lock', () => {
+  test('first taker wins; a live holder blocks; a dead or reused-pid holder is taken over; release', () => {
+    const lock = join(mkdtempSync(join(tmpdir(), 'dmr-')), 'dm-replay.json.lock')
+    const alive = new Map<number, string>([[100, '100 5 boot'], [200, '200 9 boot']])
+    const identityOf = (pid: number) => alive.get(pid) ?? null
+    expect(acquireLock(lock, '100 5 boot', identityOf)).toBe(true)
+    expect(statSync(lock).mode & 0o777).toBe(0o600)
+    expect(acquireLock(lock, '100 5 boot', identityOf)).toBe(true)   // re-entrant
+    expect(acquireLock(lock, '200 9 boot', identityOf)).toBe(false)  // 100 is alive
+    alive.set(100, '100 77 boot')  // pid 100 reused by another process after a restart
+    expect(acquireLock(lock, '200 9 boot', identityOf)).toBe(true)
+    expect(readFileSync(lock, 'utf8')).toBe('200 9 boot')
+    releaseLock(lock, '100 5 boot')   // not ours: untouched
+    expect(existsSync(lock)).toBe(true)
+    releaseLock(lock, '200 9 boot')
+    expect(existsSync(lock)).toBe(false)
   })
 })
