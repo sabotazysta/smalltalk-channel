@@ -6,7 +6,10 @@
 // "Human" is decided from data the server attests, never from the nick:
 //   - the `account` server tag (account-tag cap; ergo sets it after SASL, a client cannot) and
 //   - the human account list = Talk's ALLOWED_ACCOUNTS (the only accounts that may log in to
-//     talk.hanza.dev), i.e. the same list as [verified-operator] (verify.ts, resolveOperatorAccounts).
+//     talk.hanza.dev).
+// HUMAN is about PRIORITY only. It is NOT the operator list (verify.ts, HANZA_OPERATOR_ACCOUNTS,
+// the [verified-operator] label = authority in agents' eyes): a human need not be an operator, and
+// nothing here adds or reads that label.
 // On the Hanza ergo account self-registration is off, so every account is provisioned: a known
 // account that is not on the human list is an agent or a minion ("false"). No account tag, or no
 // list for this server, means we cannot tell ("unknown") — never guessed from the nick.
@@ -18,7 +21,24 @@
 //
 // Kept out of server.ts so it can be unit-tested (server.ts can't be imported from a test).
 
-import { ASCII_IRC_NAME } from './verify'
+import { ASCII_IRC_NAME, parseOperatorAccounts, HANZA_IRC_HOST } from './verify'
+
+/**
+ * Human accounts used when SMALLTALK_HUMAN_ACCOUNTS is NOT set — and ONLY on the Hanza ergo: a
+ * mirror of Talk's ALLOWED_ACCOUNTS (hanza-chat-talk deploy/values.yaml). Priority only, see above.
+ */
+export const DEFAULT_HUMAN_ACCOUNTS = 'jedrzej,gosia,Michal,michalf,balor,kacper,daniel'
+
+/** Human list for one connection: env set (even "") -> that value; unset -> the default on the Hanza ergo only. */
+export function resolveHumanAccounts(env: string | undefined, host: string): Set<string> {
+  if (env !== undefined) return parseOperatorAccounts(env)
+  return parseOperatorAccounts(host === HANZA_IRC_HOST ? DEFAULT_HUMAN_ACCOUNTS : '')
+}
+
+/** SMALLTALK_HUMAN_HIGH_SHARED: "true"/"1"/"yes"/"on" = a human line in a shared channel is high too. Default off. */
+export function parseFlag(raw: string | undefined): boolean {
+  return /^(1|true|yes|on)$/i.test((raw ?? '').trim())
+}
 
 /** meta.human / meta.human_group values (MCP meta values are strings). */
 export type HumanFlag = 'true' | 'false' | 'unknown'
@@ -39,7 +59,10 @@ export function classifyAccount(account: string | undefined, humans: Set<string>
   return humans.has(key) ? 'true' : 'false'
 }
 
-/** Channels never treated as human groups (comma/space separated). Unset = #general,#dev. */
+/**
+ * The big shared channels (comma/space separated). Unset = #general,#dev. Never a human group, and
+ * a human line there is high only with SMALLTALK_HUMAN_HIGH_SHARED (else its own normal notification).
+ */
 export const DEFAULT_HUMAN_GROUP_EXCLUDE = '#general,#dev'
 export function parseChannelList(raw: string | undefined): Set<string> {
   const out = new Set<string>()

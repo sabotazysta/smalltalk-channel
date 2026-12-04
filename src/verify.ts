@@ -246,7 +246,7 @@ export function parseOperatorAccounts(raw: string | undefined): Set<string> {
  * the humans). On any other server the same names mean nothing, so the default is empty there.
  * Set the env to override (it then applies to every connection); set it to "" to disable.
  */
-export const DEFAULT_OPERATOR_ACCOUNTS = 'jedrzej,gosia,Michal,michalf,balor,kacper,daniel'
+export const DEFAULT_OPERATOR_ACCOUNTS = 'jedrzej,gosia,Michal,michalf,balor'
 export const HANZA_IRC_HOST = 'hanza.smalltalk.chat'
 
 /**

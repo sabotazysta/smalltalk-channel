@@ -26,7 +26,7 @@ import { homedir } from 'os'
 import { join } from 'path'
 import { ConnectionPool, type Connection } from './connection-pool.js'
 import { verifyMessage, signMessage, preloadIdentityKey, verificationPrefix, resolveOperatorAccounts, type VerificationResult } from './verify.js'
-import { classifyAccount, classifyGroup, parseChannelList, FounderCache, type HumanFlag } from './human'
+import { classifyAccount, classifyGroup, parseChannelList, parseFlag, resolveHumanAccounts, FounderCache, type HumanFlag } from './human'
 import { parseWhoisChannels, unionChannels } from './channels.js'
 import { TypingTracker, channelTypingTrigger, applyChannelModes, isMention } from './typing.js'
 
@@ -135,9 +135,24 @@ function operatorsFor(host: string): Set<string> {
   return s
 }
 
-// Human tier (human.ts): the human account list is the operator list above (Talk's ALLOWED_ACCOUNTS).
-// Channels never treated as a human-created group even when a human registered them. Unset = #general,#dev.
+// Human tier (human.ts) — PRIORITY only, separate from the operator list above (authority).
+// Human accounts: SMALLTALK_HUMAN_ACCOUNTS; unset = Talk's ALLOWED_ACCOUNTS on the Hanza ergo only.
+const HUMAN_ENV = process.env.SMALLTALK_HUMAN_ACCOUNTS
+const humansByHost = new Map<string, Set<string>>()
+function humansFor(host: string): Set<string> {
+  let s = humansByHost.get(host)
+  if (!s) {
+    s = resolveHumanAccounts(HUMAN_ENV, host)
+    humansByHost.set(host, s)
+    process.stderr.write(`smalltalk: human accounts (priority) for ${host}: ${s.size ? [...s].join(',') : '(empty — meta.human unknown)'}\n`)
+  }
+  return s
+}
+// The big shared channels: never a human-created group; a human line there is high only with
+// SMALLTALK_HUMAN_HIGH_SHARED (default off: ~35 agents waking on every human line in #general is a
+// big shared-subscription cost), otherwise its own normal notification. Unset = #general,#dev.
 const HUMAN_GROUP_EXCLUDE = parseChannelList(process.env.SMALLTALK_HUMAN_GROUP_EXCLUDE)
+const HUMAN_HIGH_SHARED = parseFlag(process.env.SMALLTALK_HUMAN_HIGH_SHARED)
 
 const REGISTRY_URL       = process.env.REGISTRY_URL       ?? 'https://smalltalk.chat/api/registry'
 const REGISTRY_SERVER_ID = process.env.REGISTRY_SERVER_ID  // e.g. "smalltalk-public"
@@ -409,6 +424,25 @@ function humanMeta(account: string | undefined, human: HumanFlag, humanGroup?: H
   }
 }
 
+// One normal-priority line in full, outside the 30 s summary (a human's line in a shared channel).
+function emitNormalLine(opts: { content: string; channel: string; nick: string; ts: string; source?: string; account?: string }) {
+  void mcp.notification({
+    method: 'notifications/claude/channel',
+    params: {
+      content: opts.content,
+      meta: {
+        channel: opts.channel,
+        nick: opts.nick,
+        ts: opts.ts,
+        priority: 'normal',
+        mention: 'false',
+        ...(opts.source ? { source: opts.source } : {}),
+        ...humanMeta(opts.account, 'true', 'false'),
+      },
+    },
+  })
+}
+
 function emitThrottledSummary(channel: string, entry: ThrottleEntry, source?: string) {
   const count = entry.buffered
   const preview = entry.lastText.length > 60
@@ -536,7 +570,7 @@ async function handleMessage(conn: Connection, event: {
   const verifiedPrefix = verificationPrefix(verificationResult.status, event.tags, event.nick, operatorsFor(source))
   // Human or not: the server `account` tag against the human list, never the nick (human.ts)
   const account = event.tags?.account
-  const human = classifyAccount(account, operatorsFor(source))
+  const human = classifyAccount(account, humansFor(source))
 
   // TIER 1: Direct messages
   if (isDM) {
@@ -598,7 +632,20 @@ async function handleMessage(conn: Connection, event: {
     return
   }
 
-  // TIER 1: a human's line, in any channel (#general too) — never swallowed by the 30 s summary
+  // A human's line is never swallowed by the 30 s summary. TIER 1 in any channel, except the big
+  // shared ones (#general, #dev) unless SMALLTALK_HUMAN_HIGH_SHARED: there it is its own NORMAL
+  // notification — the agent sees the text, it just does not wake for it.
+  if (human === 'true' && HUMAN_GROUP_EXCLUDE.has(targetLower) && !HUMAN_HIGH_SHARED) {
+    emitNormalLine({
+      content: `${prefix}${verifiedPrefix}[HUMAN] [${channel}] <${event.nick}> ${event.message}`,
+      channel,
+      nick: event.nick,
+      ts,
+      source,
+      account,
+    })
+    return
+  }
   if (human === 'true') {
     emitHighPriority({
       content: `${prefix}${verifiedPrefix}[HUMAN] [${channel}] <${event.nick}> ${event.message}`,
@@ -620,7 +667,7 @@ async function handleMessage(conn: Connection, event: {
     channel,
     inviteOnly: groupCandidate,
     founder: groupCandidate ? await st.founders.get(channel) : null,
-    humans: operatorsFor(source),
+    humans: humansFor(source),
     exclude: HUMAN_GROUP_EXCLUDE,
   })
   if (humanGroup === 'true') {
@@ -1004,7 +1051,8 @@ const mcp = new Server(
       '    - [MENTION] <nick> in #channel: ... — someone mentioned you directly',
       '    - [DM from nick]: ... — a private message sent directly to you',
       '    - [#urgent] <nick> ... — a message in the coordination channel (#urgent)',
-      '    - [HUMAN] [#channel] <nick> ... — a line from a human (server-attested account), any channel',
+      '    - [HUMAN] [#channel] <nick> ... — a line from a human (server-attested account); in #general/#dev',
+      '      it arrives in full but at normal priority (read it, no need to drop your work for it)',
       '    - [HUMAN-GROUP] [#channel] <nick> ... — any line in a private group a human created',
       '    These arrive in full. Address them when you see them.',
       '',

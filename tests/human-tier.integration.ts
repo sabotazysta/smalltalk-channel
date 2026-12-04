@@ -7,12 +7,14 @@
  *   bun run tests/human-tier.integration.ts
  *
  * Accounts: hagent (the plugin), hhuman (a human: on HANZA_OPERATOR_ACCOUNTS), hbot (another agent).
+ * hhuman is HUMAN (SMALLTALK_HUMAN_ACCOUNTS) but not an operator (HANZA_OPERATOR_ACCOUNTS="").
  * Checks, through the real plugin over MCP stdio:
- *   1. #general: hhuman then hbot within 30 s -> hhuman's line is HIGH at once ([HUMAN], meta.human
- *      true, meta.account), hbot's line is the normal throttled summary (meta.human false).
+ *   1. #general: hhuman then hbot within 30 s -> hhuman's line is its own NORMAL notification in
+ *      full ([HUMAN], meta.human true, meta.account), not folded into hbot's throttled summary;
+ *      with SMALLTALK_HUMAN_HIGH_SHARED=1 it is HIGH. A human line in a non-shared channel is HIGH.
  *   2. #hgrp: +is, registered with ChanServ by hhuman -> hbot's line is HIGH ([HUMAN-GROUP]).
  *   3. #bgrp: +is, registered by hbot -> hbot's line stays normal.
- *   4. A DM from hhuman carries meta.human true, unchanged [DM from ...] content.
+ *   4. A DM from hhuman carries meta.human true, unchanged [DM from ...] content, no [verified-operator].
  * The plugin runs with HOME set to a temp dir: it must never read or write the real
  * ~/.claude/channels/smalltalk (.env, joined-channels.json).
  */
@@ -99,14 +101,81 @@ async function main() {
   bot.send(`JOIN ${HGRP}`); await bot.waitFor(new RegExp(` JOIN :?${HGRP}`))
   human.send('JOIN #general'); bot.send('JOIN #general')
 
+  // the human is a member of the agent's group too (a human line outside #general/#dev)
+  bot.send(`INVITE hhuman ${BGRP}`); await human.waitFor(new RegExp(` INVITE hhuman :?${BGRP}`))
+  human.send(`JOIN ${BGRP}`); await human.waitFor(new RegExp(` JOIN :?${BGRP}`))
+
+  // ---- phase 1: defaults (SMALLTALK_HUMAN_HIGH_SHARED off) --------------------------------
+  // hhuman is HUMAN (priority) but NOT an operator: HANZA_OPERATOR_ACCOUNTS="" -> no [verified-operator]
+  let p = startPlugin({})
+  // invite the plugin once it is online (an INVITE to an absent nick fails); it auto-joins and
+  // learns +i from its own MODE query
+  await human.waitFor(/:hagent!\S+ JOIN :?#general/, 15000)
+  human.send(`INVITE hagent ${HGRP}`); bot.send(`INVITE hagent ${BGRP}`)
+  await human.waitFor(new RegExp(`:hagent!\\S+ JOIN :?${HGRP}`), 8000)
+  await bot.waitFor(new RegExp(`:hagent!\\S+ JOIN :?${BGRP}`), 8000)
+  await sleep(2000)
+
+  human.send('PRIVMSG #general :human line in general')
+  await sleep(300)
+  bot.send('PRIVMSG #general :bot line in general')
+  bot.send(`PRIVMSG ${HGRP} :bot line in a human group`)
+  bot.send(`PRIVMSG ${BGRP} :bot line in a bot group`)
+  await sleep(300)
+  human.send(`PRIVMSG ${BGRP} :human line in a bot group`)
+  human.send('PRIVMSG hagent :human dm')
+  await sleep(3000)
+
+  if (process.env.DEBUG_NOTES) console.log(JSON.stringify(p.notes, null, 1))
+  let find = (s: string) => p.notes.find((n) => String(n.content).includes(s))
+  const h = find('human line in general')
+  ok('shared channel, flag off: human line is its OWN normal notification, full text',
+    h?.meta?.priority === 'normal' && String(h?.content).endsWith('[HUMAN] [#general] <hhuman> human line in general'), JSON.stringify(h))
+  ok('human line meta.human=true, meta.account=hhuman', h?.meta?.human === 'true' && h?.meta?.account === 'hhuman', JSON.stringify(h?.meta))
+  const b = find('bot line in general')
+  ok('agent line in #general stays normal (summary)', b?.meta?.priority === 'normal' && b?.meta?.human === 'false', JSON.stringify(b))
+  ok('human line is not swallowed into that summary', b !== h && !String(b?.content).includes('human line'), JSON.stringify(b))
+  const hb = find('human line in a bot group')
+  ok('human line outside the shared channels is high', hb?.meta?.priority === 'high' && String(hb?.content).includes(`[HUMAN] [${BGRP}] <hhuman>`), JSON.stringify(hb))
+  const g = find('bot line in a human group')
+  ok('any line in a human-founded +i group is high', g?.meta?.priority === 'high' && String(g?.content).includes(`[HUMAN-GROUP] [${HGRP}] <hbot>`) && g?.meta?.human_group === 'true', JSON.stringify(g))
+  const bg = find('bot line in a bot group')
+  ok('a line in an agent-founded group stays normal', bg?.meta?.priority === 'normal' && bg?.meta?.human_group === 'false', JSON.stringify(bg))
+  const dm = find('human dm')
+  ok('DM high, content unchanged, meta.human=true', dm?.meta?.priority === 'high' && dm?.content === '[DM from hhuman]: human dm' && dm?.meta?.human === 'true', JSON.stringify(dm))
+  ok('HUMAN is not OPERATOR: no [verified-operator] anywhere', !p.notes.some((n) => String(n.content).includes('[verified-operator]')), JSON.stringify(p.notes.map((n) => n.content)))
+  await p.stop()
+
+  // ---- phase 2: SMALLTALK_HUMAN_HIGH_SHARED=1 ------------------------------------------------
+  human.lines = []
+  p = startPlugin({ SMALLTALK_HUMAN_HIGH_SHARED: '1' })
+  await human.waitFor(/:hagent!\S+ JOIN :?#general/, 15000)
+  await sleep(1500)
+  human.send('PRIVMSG #general :human line with the flag on')
+  await sleep(2000)
+  find = (s: string) => p.notes.find((n) => String(n.content).includes(s))
+  const on = find('human line with the flag on')
+  ok('shared channel, flag on: human line is high', on?.meta?.priority === 'high' && String(on?.content).includes('[HUMAN] [#general] <hhuman>'), JSON.stringify(on))
+  await p.stop()
+
+  human.close(); bot.close()
+  console.log(`\n${passed} passed, ${failed} failed`)
+  if (failed) { console.log('--- plugin stderr ---\n' + lastErr.split('\n').slice(-30).join('\n')); process.exit(1) }
+  process.exit(0)
+}
+
+let lastErr = ''
+/** The real plugin over MCP stdio, HOME in a temp dir, collecting channel notifications. */
+function startPlugin(extra: Record<string, string>) {
   const home = mkdtempSync(join(tmpdir(), 'stc-human-'))
   const proc = spawn('bun', ['run', SERVER_PATH], {
     env: {
       PATH: process.env.PATH ?? '', HOME: home,
       IRC_NICK: 'hagent', IRC_USERNAME: 'hagent', IRC_PASSWORD: pass('hagent'),
       IRC_HOST: HOST, IRC_PORT: String(PORT), IRC_TLS: 'false',
-      IRC_CHANNELS: '#general', HANZA_OPERATOR_ACCOUNTS: 'hhuman',
+      IRC_CHANNELS: '#general', SMALLTALK_HUMAN_ACCOUNTS: 'hhuman', HANZA_OPERATOR_ACCOUNTS: '',
       HANZA_KEYRING_URL: 'http://127.0.0.1:9',
+      ...extra,
     },
     stdio: ['pipe', 'pipe', 'pipe'],
   })
@@ -116,46 +185,11 @@ async function main() {
     buf += d.toString(); const ls = buf.split('\n'); buf = ls.pop() ?? ''
     for (const l of ls) { try { const j = JSON.parse(l); if (j.method === 'notifications/claude/channel') notes.push(j.params) } catch {} }
   })
-  let err = ''
-  proc.stderr.on('data', (d: Buffer) => { err += d.toString() })
+  lastErr = ''
+  proc.stderr.on('data', (d: Buffer) => { lastErr += d.toString() })
   proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 't', version: '0' } } }) + '\n')
-
-  // invite the plugin once it is online (an INVITE to an absent nick fails); it auto-joins and
-  // learns +i from its own MODE query
-  await human.waitFor(/:hagent!\S+ JOIN :?#general/, 15000)
-  human.send(`INVITE hagent ${HGRP}`); bot.send(`INVITE hagent ${BGRP}`)
-  await human.waitFor(new RegExp(`:hagent!\\S+ JOIN :?${HGRP}`), 8000)
-  await bot.waitFor(new RegExp(`:hagent!\\S+ JOIN :?${BGRP}`), 8000)
-  await sleep(2000)
-
-  
-  human.send('PRIVMSG #general :human line in general')
-  await sleep(300)
-  bot.send('PRIVMSG #general :bot line in general')
-  bot.send(`PRIVMSG ${HGRP} :bot line in a human group`)
-  bot.send(`PRIVMSG ${BGRP} :bot line in a bot group`)
-  human.send('PRIVMSG hagent :human dm')
-  await sleep(3000)
-
-  if (process.env.DEBUG_NOTES) console.log(JSON.stringify(notes, null, 1))
-  const find = (s: string) => notes.find((n) => String(n.content).includes(s))
-  const h = find('human line in general')
-  ok('human line in #general is high at once', h?.meta?.priority === 'high' && /\[HUMAN\] \[#general\] <hhuman>/.test(h?.content), JSON.stringify(h))
-  ok('human line meta.human=true, meta.account=hhuman', h?.meta?.human === 'true' && h?.meta?.account === 'hhuman', JSON.stringify(h?.meta))
-  const b = find('bot line in general')
-  ok('agent line in #general stays normal (summary)', b?.meta?.priority === 'normal' && b?.meta?.human === 'false', JSON.stringify(b))
-  ok('human line is not swallowed into that summary', !String(b?.content).includes('human line'), JSON.stringify(b))
-  const g = find('bot line in a human group')
-  ok('any line in a human-founded +i group is high', g?.meta?.priority === 'high' && String(g?.content).includes(`[HUMAN-GROUP] [${HGRP}] <hbot>`) && g?.meta?.human_group === 'true', JSON.stringify(g))
-  const bg = find('bot line in a bot group')
-  ok('a line in an agent-founded group stays normal', bg?.meta?.priority === 'normal' && bg?.meta?.human_group === 'false', JSON.stringify(bg))
-  const dm = find('human dm')
-  ok('DM content unchanged, meta.human=true', dm?.meta?.priority === 'high' && dm?.content === '[verified-operator] [DM from hhuman]: human dm' && dm?.meta?.human === 'true', JSON.stringify(dm))
-
-  proc.kill('SIGTERM'); human.close(); bot.close()
-  console.log(`\n${passed} passed, ${failed} failed`)
-  if (failed) { console.log('--- plugin stderr ---\n' + err.split('\n').slice(-30).join('\n')); process.exit(1) }
-  process.exit(0)
+  const stop = () => new Promise<void>((r) => { proc.on('close', () => r()); proc.kill('SIGTERM'); setTimeout(r, 3000) })
+  return { notes, stop }
 }
 
 main().catch((e) => { console.error(e); process.exit(1) })

@@ -5,9 +5,9 @@ import { test, expect, describe } from 'bun:test'
 import { EventEmitter } from 'node:events'
 import {
   classifyAccount, classifyGroup, parseChannelList, parseChanServInfoLine, FounderCache,
-  DEFAULT_HUMAN_GROUP_EXCLUDE,
+  DEFAULT_HUMAN_GROUP_EXCLUDE, resolveHumanAccounts, parseFlag,
 } from '../human'
-import { parseOperatorAccounts, resolveOperatorAccounts, HANZA_IRC_HOST } from '../verify'
+import { parseOperatorAccounts, resolveOperatorAccounts, HANZA_IRC_HOST, isVerifiedOperator, verificationPrefix } from '../verify'
 import { ConnectionPool } from '../connection-pool'
 
 const humans = parseOperatorAccounts('jedrzej,gosia,Michal')
@@ -28,15 +28,46 @@ describe('classifyAccount', () => {
     expect(classifyAccount('jedrzeK', humans)).toBe('unknown')
   })
   test('no human list for this server = unknown for everyone (never "false")', () => {
-    const none = resolveOperatorAccounts(undefined, 'irc.example.org')
+    const none = resolveHumanAccounts(undefined, 'irc.example.org')
     expect(classifyAccount('jedrzej', none)).toBe('unknown')
     expect(classifyAccount('bandit', none)).toBe('unknown')
   })
-  test('the built-in Hanza list holds every Talk login account', () => {
-    const def = resolveOperatorAccounts(undefined, HANZA_IRC_HOST)
+  test('the built-in Hanza human list holds every Talk login account', () => {
+    const def = resolveHumanAccounts(undefined, HANZA_IRC_HOST)
     for (const a of ['jedrzej', 'gosia', 'michal', 'michalf', 'balor', 'kacper', 'daniel']) {
       expect(classifyAccount(a, def)).toBe('true')
     }
+  })
+  test('SMALLTALK_HUMAN_ACCOUNTS overrides on every server; "" = nobody', () => {
+    expect(classifyAccount('x', resolveHumanAccounts('x', 'irc.example.org'))).toBe('true')
+    expect(classifyAccount('jedrzej', resolveHumanAccounts('', HANZA_IRC_HOST))).toBe('unknown')
+  })
+})
+
+describe('HUMAN (priority) is not OPERATOR (authority)', () => {
+  const humansDef = resolveHumanAccounts(undefined, HANZA_IRC_HOST)
+  const opsDef = resolveOperatorAccounts(undefined, HANZA_IRC_HOST)
+  test('a human who is not an operator gets human=true and NO [verified-operator]', () => {
+    const tags = { account: 'kacper' }
+    expect(classifyAccount(tags.account, humansDef)).toBe('true')
+    expect(isVerifiedOperator(tags, 'kacper', opsDef)).toBe(false)
+    expect(verificationPrefix('unverified', tags, 'kacper', opsDef)).toBe('')
+  })
+  test('the operator list is unchanged by the human list', () => {
+    expect([...opsDef].sort()).toEqual(['balor', 'gosia', 'jedrzej', 'michal', 'michalf'])
+    expect(opsDef.has('daniel')).toBe(false)
+  })
+})
+
+describe('parseFlag (SMALLTALK_HUMAN_HIGH_SHARED)', () => {
+  test('default off; on only for an explicit yes', () => {
+    expect(parseFlag(undefined)).toBe(false)
+    expect(parseFlag('')).toBe(false)
+    expect(parseFlag('0')).toBe(false)
+    expect(parseFlag('false')).toBe(false)
+    expect(parseFlag('1')).toBe(true)
+    expect(parseFlag(' TRUE ')).toBe(true)
+    expect(parseFlag('on')).toBe(true)
   })
 })
 
