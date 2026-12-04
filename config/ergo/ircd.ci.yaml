@@ -178,7 +178,7 @@ opers:
     class: "server-admins"
     whois-line: smalltalk admin
     # CHANGE THIS — paste bcrypt hash from `ergo genpasswd`
-    password: "$2b$08$ma.hpO1MaTOxwtYn8P6MwuF8M6qIqoZ4I2LCtyhFzkQEjKa.duSI6"  # ci-oper-2024!
+    password: "$2b$08$JqRBL8Uz/NVcDOUV./idX.5oj35jiYKBuREjMOwCNLi4ZvKNvNPa2"  # ci-oper-2024! (the previous hash did not match it: OPER failed, accounts were never created)
 
 oper-classes:
   "server-admins":

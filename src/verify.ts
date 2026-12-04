@@ -218,7 +218,7 @@ export async function verifyMessage(
 // Plain ASCII IRC name. Restricting to ASCII before case-folding matters: JS toLowerCase() maps
 // some non-ASCII code points onto ASCII (U+212A KELVIN SIGN -> "k"), which would let a look-alike
 // name fold onto an allowlisted one.
-const ASCII_IRC_NAME = /^[A-Za-z0-9_\-\[\]\\`^{}|]+$/
+export const ASCII_IRC_NAME = /^[A-Za-z0-9_\-\[\]\\`^{}|]+$/
 
 /** Case-insensitive equality of two IRC names, ASCII only (anything else never matches). */
 export function sameIrcName(a: string | undefined, b: string | undefined): boolean {

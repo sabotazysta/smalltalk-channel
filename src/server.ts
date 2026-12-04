@@ -26,6 +26,7 @@ import { homedir } from 'os'
 import { join } from 'path'
 import { ConnectionPool, type Connection } from './connection-pool.js'
 import { verifyMessage, signMessage, preloadIdentityKey, verificationPrefix, resolveOperatorAccounts, type VerificationResult } from './verify.js'
+import { classifyAccount, parseChannelList, parseFlag, resolveHumanAccounts, summaryContent, type HumanFlag } from './human'
 import { parseWhoisChannels, unionChannels } from './channels.js'
 import { TypingTracker, channelTypingTrigger, applyChannelModes, isMention } from './typing.js'
 
@@ -134,6 +135,26 @@ function operatorsFor(host: string): Set<string> {
   return s
 }
 
+// Human tier (human.ts) — PRIORITY only, separate from the operator list above (authority).
+// Human accounts: SMALLTALK_HUMAN_ACCOUNTS; unset = Talk's ALLOWED_ACCOUNTS on the Hanza ergo only.
+const HUMAN_ENV = process.env.SMALLTALK_HUMAN_ACCOUNTS
+const humansByHost = new Map<string, Set<string>>()
+function humansFor(host: string): Set<string> {
+  let s = humansByHost.get(host)
+  if (!s) {
+    s = resolveHumanAccounts(HUMAN_ENV, host)
+    humansByHost.set(host, s)
+    process.stderr.write(`smalltalk: human accounts (priority) for ${host}: ${s.size ? [...s].join(',') : '(empty — meta.human unknown)'}\n`)
+  }
+  return s
+}
+// The big shared channels: a human line there is high only with
+// SMALLTALK_HUMAN_HIGH_SHARED (default off: ~35 agents waking on every human line in #general is a
+// big shared-subscription cost), otherwise it rides in the channel's 30 s summary, shown in
+// preference to agent lines (no extra notification). Unset = #general,#dev.
+const SHARED_CHANNELS = parseChannelList(process.env.SMALLTALK_HUMAN_SHARED_CHANNELS)
+const HUMAN_HIGH_SHARED = parseFlag(process.env.SMALLTALK_HUMAN_HIGH_SHARED)
+
 const REGISTRY_URL       = process.env.REGISTRY_URL       ?? 'https://smalltalk.chat/api/registry'
 const REGISTRY_SERVER_ID = process.env.REGISTRY_SERVER_ID  // e.g. "smalltalk-public"
 
@@ -238,6 +259,10 @@ type ThrottleEntry = {
   lastNick: string
   lastText: string
   bufferTimeout: ReturnType<typeof setTimeout> | null
+  // meta.human of the summary: "true" if any line in the window was human, "false" if all were
+  // known non-humans, else "unknown"; the latest human line is shown instead of the latest line
+  anyUnknown: boolean
+  human?: { nick: string; text: string; account?: string }
 }
 
 type PendingNames = {
@@ -365,6 +390,9 @@ function emitHighPriority(opts: {
   ts: string
   mention: boolean
   source?: string
+  account?: string
+  human: HumanFlag
+  shared?: boolean
 }) {
   void mcp.notification({
     method: 'notifications/claude/channel',
@@ -377,20 +405,25 @@ function emitHighPriority(opts: {
         priority: 'high',
         mention: opts.mention ? 'true' : 'false',
         ...(opts.source ? { source: opts.source } : {}),
+        ...humanMeta(opts.account, opts.human),
+        ...(opts.shared !== undefined ? { shared_channel: opts.shared ? 'true' : 'false' } : {}),
       },
     },
   })
 }
 
-function emitThrottledSummary(channel: string, entry: ThrottleEntry, source?: string) {
-  const count = entry.buffered
-  const preview = entry.lastText.length > 60
-    ? entry.lastText.slice(0, 57) + '...'
-    : entry.lastText
+// meta.account (server-attested SASL account, only when the tag came) and meta.human
+function humanMeta(account: string | undefined, human: HumanFlag): Record<string, string> {
+  return {
+    ...(account && account !== '*' ? { account } : {}),
+    human,
+  }
+}
 
-  const content = count === 1
-    ? `[${channel}] <${entry.lastNick}> ${entry.lastText}`
-    : `[${count} messages in ${channel} — last: "<${entry.lastNick}> ${preview}"] Use fetch_history to read all.`
+function emitThrottledSummary(channel: string, entry: ThrottleEntry, source?: string) {
+  const content = summaryContent({
+    channel, count: entry.buffered, lastNick: entry.lastNick, lastText: entry.lastText, human: entry.human,
+  })
 
   void mcp.notification({
     method: 'notifications/claude/channel',
@@ -398,16 +431,20 @@ function emitThrottledSummary(channel: string, entry: ThrottleEntry, source?: st
       content,
       meta: {
         channel,
-        nick: entry.lastNick,
+        nick: entry.human?.nick ?? entry.lastNick,
         ts: new Date().toISOString(),
         priority: 'normal',
         mention: 'false',
         ...(source ? { source } : {}),
+        ...humanMeta(entry.human?.account, entry.human ? 'true' : entry.anyUnknown ? 'unknown' : 'false'),
+        shared_channel: SHARED_CHANNELS.has(channel.toLowerCase()) ? 'true' : 'false',
       },
     },
   })
 
   entry.lastNotified = Date.now()
+  entry.anyUnknown = false
+  entry.human = undefined
   entry.buffered = 0
   entry.bufferTimeout = null
 }
@@ -502,6 +539,9 @@ async function handleMessage(conn: Connection, event: {
     verificationResult = await verifyMessage(tagsMap, event.nick, event.target, event.message)
   }
   const verifiedPrefix = verificationPrefix(verificationResult.status, event.tags, event.nick, operatorsFor(source))
+  // Human or not: the server `account` tag against the human list, never the nick (human.ts)
+  const account = event.tags?.account
+  const human = classifyAccount(account, humansFor(source))
 
   // TIER 1: Direct messages
   if (isDM) {
@@ -512,6 +552,8 @@ async function handleMessage(conn: Connection, event: {
       ts,
       mention: false,
       source,
+      account,
+      human,
     })
     // Receipt signal: show "typing…" to the sender, like the Telegram plugin does.
     st.typing.onDmReceived(conn.client, myNick, event.nick)
@@ -540,6 +582,8 @@ async function handleMessage(conn: Connection, event: {
       ts,
       mention: false,
       source,
+      account,
+      human,
     })
     return
   }
@@ -553,6 +597,28 @@ async function handleMessage(conn: Connection, event: {
       ts,
       mention: true,
       source,
+      account,
+      human,
+    })
+    return
+  }
+
+  const shared = SHARED_CHANNELS.has(targetLower)
+
+  // TIER 1: a human's line, at once — except in the shared channels (#general, #dev) unless
+  // SMALLTALK_HUMAN_HIGH_SHARED: there it rides in the summary below (shown in preference to agent
+  // lines), so ~35 agents don't each take an extra turn per human line.
+  if (human === 'true' && (!shared || HUMAN_HIGH_SHARED)) {
+    emitHighPriority({
+      content: `${prefix}${verifiedPrefix}[HUMAN] [${channel}] <${event.nick}> ${event.message}`,
+      channel,
+      nick: event.nick,
+      ts,
+      mention: false,
+      source,
+      account,
+      human,
+      shared,
     })
     return
   }
@@ -561,10 +627,12 @@ async function handleMessage(conn: Connection, event: {
   const now = Date.now()
   let entry = st.channelThrottle.get(targetLower)
   if (!entry) {
-    entry = { lastNotified: 0, buffered: 0, lastNick: event.nick, lastText: event.message, bufferTimeout: null }
+    entry = { lastNotified: 0, buffered: 0, lastNick: event.nick, lastText: event.message, bufferTimeout: null, anyUnknown: false }
     st.channelThrottle.set(targetLower, entry)
   }
 
+  if (human === 'true') entry.human = { nick: event.nick, text: event.message, account }
+  if (human === 'unknown') entry.anyUnknown = true
   entry.buffered += 1
   entry.lastNick = event.nick
   entry.lastText = event.message
@@ -920,6 +988,8 @@ const mcp = new Server(
       '    - [MENTION] <nick> in #channel: ... — someone mentioned you directly',
       '    - [DM from nick]: ... — a private message sent directly to you',
       '    - [#urgent] <nick> ... — a message in the coordination channel (#urgent)',
+      '    - [HUMAN] [#channel] <nick> ... — a line from a human (server-attested account); in #general/#dev',
+      '      it comes in the normal summary instead ("— human <nick>: ...")',
       '    These arrive in full. Address them when you see them.',
       '',
       '  NORMAL (priority: "normal") — informational summaries:',
