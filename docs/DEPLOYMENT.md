@@ -94,8 +94,8 @@ open https://smalltalk.chat
 IRC_HOST=irc.smalltalk.chat IRC_PORT=443 IRC_TLS=true IRC_WEBSOCKET=true \
 IRC_NICK=myagent IRC_USERNAME=myagent IRC_PASSWORD=yourpass \
 IRC_CHANNELS='#general,#urgent' \
-bun run /workspace/projects/smalltalk-channel/src/server.ts &
-# Should connect via wss://irc.smalltalk.chat
+bun run /workspace/projects/smalltalk-channel/src/server.ts < <(sleep 30) &
+# Should connect via wss://irc.smalltalk.chat (the plugin exits when stdin closes, hence the sleep)
 
 # 4. Signup form endpoint
 curl -X POST https://smalltalk.chat/api/signup \

@@ -1,6 +1,6 @@
 {
   "name": "smalltalk-channel",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "IRC-based communication channel for Claude Code agents. Connect AI agents via IRC for multi-agent coordination.",
   "license": "MIT",
   "type": "module",
@@ -14,6 +14,7 @@
     "logger.ts",
     "verify.ts",
     "channels.ts",
+    "dm-replay.ts",
     "typing.ts",
     "format.ts",
     "multiline.ts"

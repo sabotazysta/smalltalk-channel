@@ -22,6 +22,9 @@ jobs:
       - name: Install dependencies
         run: cd src && bun install
 
+      - name: Unit tests
+        run: cd src && bun test
+
       - name: Start Ergo IRC server
         run: |
           docker run -d \
@@ -70,3 +73,8 @@ jobs:
         run: |
           cd ${{ github.workspace }}
           bun run tests/human-tier.integration.ts
+
+      - name: Run DM replay integration test
+        run: |
+          cd ${{ github.workspace }}
+          bun run tests/dm-replay.integration.ts

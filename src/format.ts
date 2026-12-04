@@ -3,7 +3,7 @@
 // IT from a test file would try to spin up a real stdio MCP server / IRC connections, so this
 // module exists specifically to hold logic that has NO business needing a live connection.
 
-export type HistoryMessage = { ts: string; nick: string; text: string; msgid?: string }
+export type HistoryMessage = { ts: string; nick: string; text: string; msgid?: string; tags?: Record<string, string> }
 
 export function getEventTs(time: Date | string | null | undefined): string {
   if (!time) return new Date().toISOString()
