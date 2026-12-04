@@ -26,6 +26,7 @@ import { homedir } from 'os'
 import { join } from 'path'
 import { ConnectionPool, type Connection } from './connection-pool.js'
 import { verifyMessage, signMessage, preloadIdentityKey, verificationPrefix, resolveOperatorAccounts, type VerificationResult } from './verify.js'
+import { classifyAccount, classifyGroup, parseChannelList, FounderCache, type HumanFlag } from './human'
 import { parseWhoisChannels, unionChannels } from './channels.js'
 import { TypingTracker, channelTypingTrigger, applyChannelModes, isMention } from './typing.js'
 
@@ -134,6 +135,10 @@ function operatorsFor(host: string): Set<string> {
   return s
 }
 
+// Human tier (human.ts): the human account list is the operator list above (Talk's ALLOWED_ACCOUNTS).
+// Channels never treated as a human-created group even when a human registered them. Unset = #general,#dev.
+const HUMAN_GROUP_EXCLUDE = parseChannelList(process.env.SMALLTALK_HUMAN_GROUP_EXCLUDE)
+
 const REGISTRY_URL       = process.env.REGISTRY_URL       ?? 'https://smalltalk.chat/api/registry'
 const REGISTRY_SERVER_ID = process.env.REGISTRY_SERVER_ID  // e.g. "smalltalk-public"
 
@@ -238,6 +243,9 @@ type ThrottleEntry = {
   lastNick: string
   lastText: string
   bufferTimeout: ReturnType<typeof setTimeout> | null
+  // meta.human of the summary: "false" only when every buffered line was a known non-human
+  allNonHuman: boolean
+  groupUnknown: boolean  // a buffered line's human-group lookup had no answer
 }
 
 type PendingNames = {
@@ -272,6 +280,7 @@ type ConnState = {
   channelThrottle: Map<string, ThrottleEntry>
   typing: TypingTracker
   inviteOnly: Set<string>  // lowercased channels currently +i (from MODE replies/changes)
+  founders: FounderCache   // channel -> ChanServ founder account (human-created groups)
 }
 
 const connStates = new Map<string, ConnState>()
@@ -304,6 +313,11 @@ function getState(host: string, port: number): ConnState {
       channelThrottle: new Map(),
       typing: new TypingTracker({ enabled: IRC_TYPING }),
       inviteOnly: new Set(),
+      // ChanServ INFO through the connection that is live at lookup time (reconnects replace it)
+      founders: new FounderCache((ch) => {
+        const conn = pool.getAll().find((c) => connKey(c.config.host, c.config.port) === key)
+        return conn ? pool.chanServFounder(conn, ch) : Promise.resolve(undefined)
+      }),
     }
     connStates.set(key, s)
   }
@@ -365,6 +379,9 @@ function emitHighPriority(opts: {
   ts: string
   mention: boolean
   source?: string
+  account?: string
+  human: HumanFlag
+  humanGroup?: HumanFlag
 }) {
   void mcp.notification({
     method: 'notifications/claude/channel',
@@ -377,9 +394,19 @@ function emitHighPriority(opts: {
         priority: 'high',
         mention: opts.mention ? 'true' : 'false',
         ...(opts.source ? { source: opts.source } : {}),
+        ...humanMeta(opts.account, opts.human, opts.humanGroup),
       },
     },
   })
+}
+
+// meta.account (server-attested SASL account, only when the tag came), meta.human, meta.human_group
+function humanMeta(account: string | undefined, human: HumanFlag, humanGroup?: HumanFlag): Record<string, string> {
+  return {
+    ...(account && account !== '*' ? { account } : {}),
+    human,
+    ...(humanGroup ? { human_group: humanGroup } : {}),
+  }
 }
 
 function emitThrottledSummary(channel: string, entry: ThrottleEntry, source?: string) {
@@ -403,11 +430,16 @@ function emitThrottledSummary(channel: string, entry: ThrottleEntry, source?: st
         priority: 'normal',
         mention: 'false',
         ...(source ? { source } : {}),
+        // human lines never reach a summary (they go out at once), so this is "false" or "unknown"
+        human: entry.allNonHuman ? 'false' : 'unknown',
+        human_group: entry.groupUnknown ? 'unknown' : 'false',
       },
     },
   })
 
   entry.lastNotified = Date.now()
+  entry.allNonHuman = true
+  entry.groupUnknown = false
   entry.buffered = 0
   entry.bufferTimeout = null
 }
@@ -502,6 +534,9 @@ async function handleMessage(conn: Connection, event: {
     verificationResult = await verifyMessage(tagsMap, event.nick, event.target, event.message)
   }
   const verifiedPrefix = verificationPrefix(verificationResult.status, event.tags, event.nick, operatorsFor(source))
+  // Human or not: the server `account` tag against the human list, never the nick (human.ts)
+  const account = event.tags?.account
+  const human = classifyAccount(account, operatorsFor(source))
 
   // TIER 1: Direct messages
   if (isDM) {
@@ -512,6 +547,8 @@ async function handleMessage(conn: Connection, event: {
       ts,
       mention: false,
       source,
+      account,
+      human,
     })
     // Receipt signal: show "typing…" to the sender, like the Telegram plugin does.
     st.typing.onDmReceived(conn.client, myNick, event.nick)
@@ -540,6 +577,8 @@ async function handleMessage(conn: Connection, event: {
       ts,
       mention: false,
       source,
+      account,
+      human,
     })
     return
   }
@@ -553,6 +592,48 @@ async function handleMessage(conn: Connection, event: {
       ts,
       mention: true,
       source,
+      account,
+      human,
+    })
+    return
+  }
+
+  // TIER 1: a human's line, in any channel (#general too) — never swallowed by the 30 s summary
+  if (human === 'true') {
+    emitHighPriority({
+      content: `${prefix}${verifiedPrefix}[HUMAN] [${channel}] <${event.nick}> ${event.message}`,
+      channel,
+      nick: event.nick,
+      ts,
+      mention: false,
+      source,
+      account,
+      human,
+    })
+    return
+  }
+
+  // TIER 1: any line in a group a human created (+i, ChanServ founder is a human; not the excluded
+  // shared channels). ChanServ is asked only for +i channels, once per channel per cache TTL.
+  const groupCandidate = st.inviteOnly.has(targetLower) && !HUMAN_GROUP_EXCLUDE.has(targetLower)
+  const humanGroup = classifyGroup({
+    channel,
+    inviteOnly: groupCandidate,
+    founder: groupCandidate ? await st.founders.get(channel) : null,
+    humans: operatorsFor(source),
+    exclude: HUMAN_GROUP_EXCLUDE,
+  })
+  if (humanGroup === 'true') {
+    emitHighPriority({
+      content: `${prefix}${verifiedPrefix}[HUMAN-GROUP] [${channel}] <${event.nick}> ${event.message}`,
+      channel,
+      nick: event.nick,
+      ts,
+      mention: false,
+      source,
+      account,
+      human,
+      humanGroup,
     })
     return
   }
@@ -561,10 +642,12 @@ async function handleMessage(conn: Connection, event: {
   const now = Date.now()
   let entry = st.channelThrottle.get(targetLower)
   if (!entry) {
-    entry = { lastNotified: 0, buffered: 0, lastNick: event.nick, lastText: event.message, bufferTimeout: null }
+    entry = { lastNotified: 0, buffered: 0, lastNick: event.nick, lastText: event.message, bufferTimeout: null, allNonHuman: true, groupUnknown: false }
     st.channelThrottle.set(targetLower, entry)
   }
 
+  if (human !== 'false') entry.allNonHuman = false
+  if (humanGroup === 'unknown') entry.groupUnknown = true
   entry.buffered += 1
   entry.lastNick = event.nick
   entry.lastText = event.message
@@ -697,6 +780,7 @@ pool.onPart = (conn, event) => {
 // We left `ch`: its +i flag and member list are no longer ours to know (re-learned on rejoin).
 function forgetChannel(st: ConnState, ch: string): void {
   st.inviteOnly.delete(ch)
+  st.founders.forget(ch)
   st.channelUsers.delete(ch)
 }
 
@@ -920,6 +1004,8 @@ const mcp = new Server(
       '    - [MENTION] <nick> in #channel: ... — someone mentioned you directly',
       '    - [DM from nick]: ... — a private message sent directly to you',
       '    - [#urgent] <nick> ... — a message in the coordination channel (#urgent)',
+      '    - [HUMAN] [#channel] <nick> ... — a line from a human (server-attested account), any channel',
+      '    - [HUMAN-GROUP] [#channel] <nick> ... — any line in a private group a human created',
       '    These arrive in full. Address them when you see them.',
       '',
       '  NORMAL (priority: "normal") — informational summaries:',

@@ -218,7 +218,7 @@ export async function verifyMessage(
 // Plain ASCII IRC name. Restricting to ASCII before case-folding matters: JS toLowerCase() maps
 // some non-ASCII code points onto ASCII (U+212A KELVIN SIGN -> "k"), which would let a look-alike
 // name fold onto an allowlisted one.
-const ASCII_IRC_NAME = /^[A-Za-z0-9_\-\[\]\\`^{}|]+$/
+export const ASCII_IRC_NAME = /^[A-Za-z0-9_\-\[\]\\`^{}|]+$/
 
 /** Case-insensitive equality of two IRC names, ASCII only (anything else never matches). */
 export function sameIrcName(a: string | undefined, b: string | undefined): boolean {
@@ -246,7 +246,7 @@ export function parseOperatorAccounts(raw: string | undefined): Set<string> {
  * the humans). On any other server the same names mean nothing, so the default is empty there.
  * Set the env to override (it then applies to every connection); set it to "" to disable.
  */
-export const DEFAULT_OPERATOR_ACCOUNTS = 'jedrzej,gosia,Michal,michalf,balor'
+export const DEFAULT_OPERATOR_ACCOUNTS = 'jedrzej,gosia,Michal,michalf,balor,kacper,daniel'
 export const HANZA_IRC_HOST = 'hanza.smalltalk.chat'
 
 /**

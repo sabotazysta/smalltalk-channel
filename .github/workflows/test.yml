@@ -65,3 +65,8 @@ jobs:
         env:
           # Skip TLS test on CI (no certs)
           CI: true
+
+      - name: Run human-tier integration test
+        run: |
+          cd ${{ github.workspace }}
+          bun run tests/human-tier.integration.ts
