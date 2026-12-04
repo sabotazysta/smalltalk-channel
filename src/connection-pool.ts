@@ -11,7 +11,6 @@
 import IRC from 'irc-framework'
 import wsTransport from 'irc-framework/src/transports/websocket.js'
 import { attachMultiline } from './multiline'
-import { chanServInfoReader, PENDING } from './human'
 
 export interface ConnectionConfig {
   host: string
@@ -79,7 +78,6 @@ export class ConnectionPool {
   // Counter resets only after a connection stayed registered this long (a ban that
   // kills us seconds after registering must keep backing off).
   private stableTimers = new Map<string, ReturnType<typeof setTimeout>>()
-  private chanServQueue = new Map<string, Promise<void>>()
   public stableMs = 60_000
   private primaryHost: string | null = null
 
@@ -357,43 +355,6 @@ export class ConnectionPool {
         finish(null)
       }
     })
-  }
-
-  /**
-   * Ask ChanServ who founded `channel` (`INFO #chan`). Resolves the founder ACCOUNT, null when
-   * ChanServ says the channel is not registered, undefined when nothing usable came back in time.
-   * Never rejects. Lookups on one connection run one at a time, and a Founder line counts only after
-   * the header naming this channel (chanServInfoReader), so a late answer to a timed-out INFO is
-   * never read as the answer for the next one.
-   */
-  chanServFounder(conn: Connection, channel: string, timeoutMs = 5_000): Promise<string | null | undefined> {
-    const key = normalizeKey(conn.config.host, conn.config.port)
-    const run = () => new Promise<string | null | undefined>((resolve) => {
-      let settled = false
-      const finish = (value: string | null | undefined) => {
-        if (settled) return
-        settled = true
-        clearTimeout(timer)
-        conn.client.removeListener('notice', onNotice)
-        resolve(value)
-      }
-      const read = chanServInfoReader(channel)
-      const onNotice = (event: { nick?: string; message?: string }) => {
-        if (!/^chanserv$/i.test(event?.nick ?? '')) return
-        const v = read(event.message ?? '')
-        if (v !== PENDING) finish(v)
-      }
-      const timer = setTimeout(() => finish(undefined), timeoutMs)
-      conn.client.on('notice', onNotice)
-      try {
-        conn.client.say('ChanServ', `INFO ${channel}`)
-      } catch {
-        finish(undefined)
-      }
-    })
-    const next = (this.chanServQueue.get(key) ?? Promise.resolve()).then(run, run)
-    this.chanServQueue.set(key, next.then(() => undefined, () => undefined))
-    return next
   }
 
   async disconnect(host: string): Promise<void> {

@@ -26,7 +26,7 @@ import { homedir } from 'os'
 import { join } from 'path'
 import { ConnectionPool, type Connection } from './connection-pool.js'
 import { verifyMessage, signMessage, preloadIdentityKey, verificationPrefix, resolveOperatorAccounts, type VerificationResult } from './verify.js'
-import { classifyAccount, classifyGroup, parseChannelList, parseFlag, resolveHumanAccounts, summaryContent, FounderCache, type HumanFlag } from './human'
+import { classifyAccount, parseChannelList, parseFlag, resolveHumanAccounts, summaryContent, type HumanFlag } from './human'
 import { parseWhoisChannels, unionChannels } from './channels.js'
 import { TypingTracker, channelTypingTrigger, applyChannelModes, isMention } from './typing.js'
 
@@ -148,11 +148,11 @@ function humansFor(host: string): Set<string> {
   }
   return s
 }
-// The big shared channels: never a human-created group; a human line there is high only with
+// The big shared channels: a human line there is high only with
 // SMALLTALK_HUMAN_HIGH_SHARED (default off: ~35 agents waking on every human line in #general is a
 // big shared-subscription cost), otherwise it rides in the channel's 30 s summary, shown in
 // preference to agent lines (no extra notification). Unset = #general,#dev.
-const HUMAN_GROUP_EXCLUDE = parseChannelList(process.env.SMALLTALK_HUMAN_GROUP_EXCLUDE)
+const SHARED_CHANNELS = parseChannelList(process.env.SMALLTALK_HUMAN_SHARED_CHANNELS)
 const HUMAN_HIGH_SHARED = parseFlag(process.env.SMALLTALK_HUMAN_HIGH_SHARED)
 
 const REGISTRY_URL       = process.env.REGISTRY_URL       ?? 'https://smalltalk.chat/api/registry'
@@ -263,7 +263,6 @@ type ThrottleEntry = {
   // known non-humans, else "unknown"; the latest human line is shown instead of the latest line
   anyUnknown: boolean
   human?: { nick: string; text: string; account?: string }
-  humanGroup?: HumanFlag  // the channel's latest human-group verdict
 }
 
 type PendingNames = {
@@ -298,7 +297,6 @@ type ConnState = {
   channelThrottle: Map<string, ThrottleEntry>
   typing: TypingTracker
   inviteOnly: Set<string>  // lowercased channels currently +i (from MODE replies/changes)
-  founders: FounderCache   // channel -> ChanServ founder account (human-created groups)
 }
 
 const connStates = new Map<string, ConnState>()
@@ -331,11 +329,6 @@ function getState(host: string, port: number): ConnState {
       channelThrottle: new Map(),
       typing: new TypingTracker({ enabled: IRC_TYPING }),
       inviteOnly: new Set(),
-      // ChanServ INFO through the connection that is live at lookup time (reconnects replace it)
-      founders: new FounderCache((ch) => {
-        const conn = pool.getAll().find((c) => connKey(c.config.host, c.config.port) === key)
-        return conn ? pool.chanServFounder(conn, ch) : Promise.resolve(undefined)
-      }),
     }
     connStates.set(key, s)
   }
@@ -399,7 +392,6 @@ function emitHighPriority(opts: {
   source?: string
   account?: string
   human: HumanFlag
-  humanGroup?: HumanFlag
   shared?: boolean
 }) {
   void mcp.notification({
@@ -413,19 +405,18 @@ function emitHighPriority(opts: {
         priority: 'high',
         mention: opts.mention ? 'true' : 'false',
         ...(opts.source ? { source: opts.source } : {}),
-        ...humanMeta(opts.account, opts.human, opts.humanGroup),
+        ...humanMeta(opts.account, opts.human),
         ...(opts.shared !== undefined ? { shared_channel: opts.shared ? 'true' : 'false' } : {}),
       },
     },
   })
 }
 
-// meta.account (server-attested SASL account, only when the tag came), meta.human, meta.human_group
-function humanMeta(account: string | undefined, human: HumanFlag, humanGroup?: HumanFlag): Record<string, string> {
+// meta.account (server-attested SASL account, only when the tag came) and meta.human
+function humanMeta(account: string | undefined, human: HumanFlag): Record<string, string> {
   return {
     ...(account && account !== '*' ? { account } : {}),
     human,
-    ...(humanGroup ? { human_group: humanGroup } : {}),
   }
 }
 
@@ -445,8 +436,8 @@ function emitThrottledSummary(channel: string, entry: ThrottleEntry, source?: st
         priority: 'normal',
         mention: 'false',
         ...(source ? { source } : {}),
-        ...humanMeta(entry.human?.account, entry.human ? 'true' : entry.anyUnknown ? 'unknown' : 'false', entry.humanGroup ?? 'false'),
-        shared_channel: HUMAN_GROUP_EXCLUDE.has(channel.toLowerCase()) ? 'true' : 'false',
+        ...humanMeta(entry.human?.account, entry.human ? 'true' : entry.anyUnknown ? 'unknown' : 'false'),
+        shared_channel: SHARED_CHANNELS.has(channel.toLowerCase()) ? 'true' : 'false',
       },
     },
   })
@@ -612,20 +603,7 @@ async function handleMessage(conn: Connection, event: {
     return
   }
 
-  // Is this a group a human created (+i, ChanServ founder is a human; never the shared channels)?
-  // Only meta.human_group: it does not change the tier (agent lines there are throttled like
-  // anywhere, so agents in one group can't wake each other in a loop). ChanServ is asked only for
-  // +i channels, only when there is a human list, once per channel per cache TTL.
-  const shared = HUMAN_GROUP_EXCLUDE.has(targetLower)
-  const humans = humansFor(source)
-  const groupCandidate = st.inviteOnly.has(targetLower) && !shared && humans.size > 0
-  const humanGroup = classifyGroup({
-    channel,
-    inviteOnly: groupCandidate,
-    founder: groupCandidate ? await st.founders.get(channel) : null,
-    humans,
-    exclude: HUMAN_GROUP_EXCLUDE,
-  })
+  const shared = SHARED_CHANNELS.has(targetLower)
 
   // TIER 1: a human's line, at once — except in the shared channels (#general, #dev) unless
   // SMALLTALK_HUMAN_HIGH_SHARED: there it rides in the summary below (shown in preference to agent
@@ -640,7 +618,6 @@ async function handleMessage(conn: Connection, event: {
       source,
       account,
       human,
-      humanGroup,
       shared,
     })
     return
@@ -656,7 +633,6 @@ async function handleMessage(conn: Connection, event: {
 
   if (human === 'true') entry.human = { nick: event.nick, text: event.message, account }
   if (human === 'unknown') entry.anyUnknown = true
-  entry.humanGroup = humanGroup
   entry.buffered += 1
   entry.lastNick = event.nick
   entry.lastText = event.message
@@ -789,7 +765,6 @@ pool.onPart = (conn, event) => {
 // We left `ch`: its +i flag and member list are no longer ours to know (re-learned on rejoin).
 function forgetChannel(st: ConnState, ch: string): void {
   st.inviteOnly.delete(ch)
-  st.founders.forget(ch)
   st.channelUsers.delete(ch)
 }
 
