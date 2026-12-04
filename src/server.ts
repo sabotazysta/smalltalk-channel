@@ -29,6 +29,7 @@ import { verifyMessage, signMessage, preloadIdentityKey, verificationPrefix, res
 import { classifyAccount, parseChannelList, parseFlag, resolveHumanAccounts, summaryContent, type HumanFlag } from './human'
 import { parseWhoisChannels, unionChannels } from './channels.js'
 import { TypingTracker, channelTypingTrigger, applyChannelModes, isMention } from './typing.js'
+import { loadDmState, saveDmState, markDelivered, runDmReplay, REPLAY_MARKER, type DmState, type DmMessage } from './dm-replay.js'
 
 // ---------------------------------------------------------------------------
 // Config
@@ -74,6 +75,9 @@ function logConnEvent(line: string): void {
 // touching IRC_CHANNELS or requiring a recreate.
 // ---------------------------------------------------------------------------
 const CHANNELS_FILE = join(STATE_DIR, 'joined-channels.json')
+// Last delivered DM (timestamp + recent msgids) per server+account, for DM replay after a
+// reconnect/restart — see dm-replay.ts.
+const DM_STATE_FILE = join(STATE_DIR, 'dm-replay.json')
 
 function loadPersistedChannels(key: string): string[] {
   try {
@@ -297,6 +301,10 @@ type ConnState = {
   channelThrottle: Map<string, ThrottleEntry>
   typing: TypingTracker
   inviteOnly: Set<string>  // lowercased channels currently +i (from MODE replies/changes)
+  dm: DmState | null | undefined  // undefined = not loaded yet; null = no state on disk (first run)
+  dmReplayRunning: boolean
+  dmReplayAgain: boolean
+  dmReplaySince: string | undefined  // state.lastTs snapshot taken at REGISTERED
 }
 
 const connStates = new Map<string, ConnState>()
@@ -329,6 +337,10 @@ function getState(host: string, port: number): ConnState {
       channelThrottle: new Map(),
       typing: new TypingTracker({ enabled: IRC_TYPING }),
       inviteOnly: new Set(),
+      dm: undefined,
+      dmReplayRunning: false,
+      dmReplayAgain: false,
+      dmReplaySince: undefined,
     }
     connStates.set(key, s)
   }
@@ -393,6 +405,7 @@ function emitHighPriority(opts: {
   account?: string
   human: HumanFlag
   shared?: boolean
+  replayed?: boolean
 }) {
   void mcp.notification({
     method: 'notifications/claude/channel',
@@ -407,6 +420,7 @@ function emitHighPriority(opts: {
         ...(opts.source ? { source: opts.source } : {}),
         ...humanMeta(opts.account, opts.human),
         ...(opts.shared !== undefined ? { shared_channel: opts.shared ? 'true' : 'false' } : {}),
+        ...(opts.replayed ? { replayed: 'true' } : {}),
       },
     },
   })
@@ -480,7 +494,7 @@ async function handleMessage(conn: Connection, event: {
         } else {
           pending.messages.push({
             ts: getEventTs(event.time), nick: event.nick, text: event.message,
-            msgid: event.tags?.msgid,
+            msgid: event.tags?.msgid, tags: event.tags,
           })
           pending.lastMultilineId = mlId
         }
@@ -532,33 +546,22 @@ async function handleMessage(conn: Connection, event: {
   // TIER 3: Own messages
   if (event.nick === myNick) return
 
-  // Signature verification — async, non-blocking to routing logic
-  let verificationResult: VerificationResult = { status: 'unverified' }
-  if (event.tags && Object.keys(event.tags).length > 0) {
-    const tagsMap = new Map(Object.entries(event.tags))
-    verificationResult = await verifyMessage(tagsMap, event.nick, event.target, event.message)
-  }
-  const verifiedPrefix = verificationPrefix(verificationResult.status, event.tags, event.nick, operatorsFor(source))
-  // Human or not: the server `account` tag against the human list, never the nick (human.ts)
-  const account = event.tags?.account
-  const human = classifyAccount(account, humansFor(source))
-
   // TIER 1: Direct messages
   if (isDM) {
-    emitHighPriority({
-      content: `${prefix}${verifiedPrefix}[DM from ${event.nick}]: ${event.message}`,
-      channel: 'dm',
-      nick: event.nick,
-      ts,
-      mention: false,
-      source,
-      account,
-      human,
-    })
+    // Recorded for DM replay after a restart; a DM already delivered by a replay is not repeated.
+    const dmState = dmStateFor(conn)
+    // server-time tag, not `ts`: irc-framework hands `time` over as epoch ms, which getEventTs
+    // does not parse (it falls back to "now"); the replay window needs the server's clock.
+    const rec = { ts: event.tags?.time ?? ts, nick: event.nick, text: event.message, msgid: event.tags?.msgid }
+    if (!markDelivered(dmState, rec)) return
+    saveDmStateFor(conn, dmState)
+    await emitDm(conn, { ...rec, ts, tags: event.tags }, event.target, false)
     // Receipt signal: show "typing…" to the sender, like the Telegram plugin does.
     st.typing.onDmReceived(conn.client, myNick, event.nick)
     return
   }
+
+  const { verifiedPrefix, account, human } = await classifySender(event.tags, event.nick, event.target, event.message, source)
 
   // Only forward from joined channels
   if (!st.joinedChannels.has(targetLower)) return
@@ -650,6 +653,146 @@ async function handleMessage(conn: Connection, event: {
   }
 }
 
+// Signature label + human tier for one message (shared by live delivery and DM replay).
+async function classifySender(tags: Record<string, string> | undefined, nick: string, target: string, message: string, source: string) {
+  // Signature verification — async, non-blocking to routing logic
+  let verificationResult: VerificationResult = { status: 'unverified' }
+  if (tags && Object.keys(tags).length > 0) {
+    const tagsMap = new Map(Object.entries(tags))
+    verificationResult = await verifyMessage(tagsMap, nick, target, message)
+  }
+  const verifiedPrefix = verificationPrefix(verificationResult.status, tags, nick, operatorsFor(source))
+  // Human or not: the server `account` tag against the human list, never the nick (human.ts)
+  const account = tags?.account
+  const human = classifyAccount(account, humansFor(source))
+  return { verifiedPrefix, account, human }
+}
+
+async function emitDm(conn: Connection, m: DmMessage, target: string, replayed: boolean) {
+  const source = normalizeHost(conn.config.host)
+  const { verifiedPrefix, account, human } = await classifySender(m.tags, m.nick, target, m.text, source)
+  emitHighPriority({
+    content: `${serverPrefix(conn)}${replayed ? REPLAY_MARKER + ' ' : ''}${verifiedPrefix}[DM from ${m.nick}]: ${m.text}`,
+    channel: 'dm',
+    nick: m.nick,
+    ts: m.ts,
+    mention: false,
+    source,
+    account,
+    human,
+    replayed,
+  })
+}
+
+// ---------------------------------------------------------------------------
+// DM replay after (re)connect — O-STC-DM-REPLAY, logic in dm-replay.ts
+// ---------------------------------------------------------------------------
+
+function dmStateKey(conn: Connection): string {
+  return `${connKey(conn.config.host, conn.config.port)}|${(conn.config.username ?? conn.config.nick).toLowerCase()}`
+}
+
+function dmStateFor(conn: Connection): DmState {
+  const st = getState(conn.config.host, conn.config.port)
+  if (st.dm === undefined) st.dm = loadDmState(DM_STATE_FILE, dmStateKey(conn))
+  // A live DM before the first replay pass: start the record at that DM.
+  if (st.dm === null) st.dm = { lastTs: new Date().toISOString(), delivered: [] }
+  return st.dm
+}
+
+function saveDmStateFor(conn: Connection, state: DmState): void {
+  try {
+    saveDmState(DM_STATE_FILE, dmStateKey(conn), state)
+  } catch (e) {
+    process.stderr.write(`smalltalk: WARNING failed to persist DM replay state: ${e}\n`)
+  }
+}
+
+const DM_REPLAY_QUERY_TIMEOUT_MS = 10_000
+
+/** CHATHISTORY TARGETS -> DM correspondents (channels dropped) with their latest timestamp. */
+function chathistoryTargets(conn: Connection, since: string, until: string): Promise<Array<{ nick: string; ts: string }>> {
+  return new Promise((resolve, reject) => {
+    const types = ['draft/chathistory-targets', 'chathistory-targets']
+    const done = () => {
+      clearTimeout(timer)
+      for (const t of types) conn.client.removeListener(`batch start ${t}`, onBatch)
+    }
+    // irc-framework emits `batch start` once the whole batch is in, with its commands attached
+    const onBatch = (event: { commands?: Array<{ command: string; params: string[] }> }) => {
+      done()
+      const out: Array<{ nick: string; ts: string }> = []
+      for (const c of event.commands ?? []) {
+        if (c.command.toUpperCase() !== 'CHATHISTORY' || (c.params[0] ?? '').toUpperCase() !== 'TARGETS') continue
+        const nick = c.params[1] ?? ''
+        if (!nick || /^[#&]/.test(nick)) continue  // DMs only
+        out.push({ nick, ts: c.params[2] ?? '' })
+      }
+      resolve(out)
+    }
+    const timer = setTimeout(() => { done(); reject(new Error('CHATHISTORY TARGETS timed out')) }, DM_REPLAY_QUERY_TIMEOUT_MS)
+    for (const t of types) conn.client.on(`batch start ${t}`, onBatch)
+    conn.client.raw(`CHATHISTORY TARGETS timestamp=${since} timestamp=${until} 50`)
+  })
+}
+
+/** CHATHISTORY AFTER <nick>, collected through the same pendingHistory path as fetch_history. */
+function chathistoryAfter(conn: Connection, nick: string, since: string, limit: number): Promise<DmMessage[]> {
+  const st = getState(conn.config.host, conn.config.port)
+  const historyKey = `dm:${nick.toLowerCase()}`
+  if (st.pendingHistory.has(historyKey)) return Promise.reject(new Error(`a history query for ${nick} is already pending`))
+  return new Promise<HistoryMessage[]>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      st.pendingHistory.delete(historyKey)
+      reject(new Error('CHATHISTORY AFTER timed out'))
+    }, DM_REPLAY_QUERY_TIMEOUT_MS)
+    st.pendingHistory.set(historyKey, { batchId: null, messages: [], resolve, reject, timer })
+    conn.client.raw(`CHATHISTORY AFTER ${nick} timestamp=${since} ${limit}`)
+  }).then((msgs) => msgs.map((m) => ({ ...m, ts: m.tags?.time ?? m.ts })))  // server time, see the live DM path
+}
+
+async function replayMissedDms(conn: Connection): Promise<void> {
+  const st = getState(conn.config.host, conn.config.port)
+  // Snapshot synchronously at REGISTERED, before any live DM of this session can move lastTs.
+  if (st.dm === undefined) st.dm = loadDmState(DM_STATE_FILE, dmStateKey(conn))
+  if (!st.dmReplayRunning || st.dmReplaySince === undefined) st.dmReplaySince = st.dm?.lastTs
+  if (st.dmReplayRunning) { st.dmReplayAgain = true; return }
+  st.dmReplayRunning = true
+  try {
+    do {
+      st.dmReplayAgain = false
+      const sinceTs = st.dmReplaySince
+      const host = normalizeHost(conn.config.host)
+      const r = await runDmReplay({
+        state: st.dm,
+        sinceTs,
+        myNicks: [conn.config.nick, currentNick(conn)],
+        nowMs: Date.now(),
+        listTargets: (a, b) => chathistoryTargets(conn, a, b),
+        fetchAfter: (n, since, limit) => chathistoryAfter(conn, n, since, limit),
+        deliver: (m) => emitDm(conn, m, currentNick(conn), true),
+        notice: (text) => emitHighPriority({
+          content: `${serverPrefix(conn)}${text}`, channel: 'dm', nick: '*', ts: new Date().toISOString(),
+          mention: false, source: host, human: 'unknown', replayed: true,
+        }),
+        save: (s) => { st.dm = s; saveDmStateFor(conn, s) },
+        log: (line) => process.stderr.write(`smalltalk: [${host}] DM replay: ${line}\n`),
+      })
+      logConnEvent(
+        `DM_REPLAY nick=${conn.config.nick} host=${conn.config.host}:${conn.config.port} ` +
+        `firstRun=${r.firstRun} delivered=${r.delivered} skipped=${r.skipped} complete=${r.complete}`
+      )
+    } while (st.dmReplayAgain && conn.status === 'connected')
+  } catch (e) {
+    // e.g. TARGETS unsupported/timed out: nothing delivered, state untouched, next reconnect retries
+    process.stderr.write(`smalltalk: WARNING DM replay failed: ${e instanceof Error ? e.message : e}\n`)
+    logConnEvent(`DM_REPLAY_FAILED nick=${conn.config.nick} host=${conn.config.host}:${conn.config.port} error=${JSON.stringify(String(e))}`)
+  } finally {
+    st.dmReplayRunning = false
+    st.dmReplaySince = undefined
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Wire pool callbacks
 // ---------------------------------------------------------------------------
@@ -670,6 +813,8 @@ pool.onRegistered = (conn) => {
   queryChannelInfo(conn, channelsToJoin)
   // Fire-and-forget: never gate registration on the server answering.
   void seedChannelsFromServer(conn)
+  // DMs that arrived while we were away (ergo always-on stores them; nothing replays them)
+  void replayMissedDms(conn)
 }
 
 // ---------------------------------------------------------------------------
