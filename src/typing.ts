@@ -126,10 +126,21 @@ export class TypingTracker {
   }
 }
 
-// Largest invite-only channel (members, us included) where unmentioned messages still show
-// typing: a human plus a minion or two. Bigger groups, and #urgent, get typing on mention only —
-// otherwise every agent in the room answers one message with a TAGMSG storm.
-export const SMALL_GROUP_MAX_MEMBERS = 4
+// Largest invite-only channel (members, us included) that counts as a SMALL PRIVATE GROUP: a human's
+// line there is high with meta.small_group (server.ts; agent lines stay throttled) and any line
+// shows typing even unmentioned. Bigger groups, and #urgent, get typing on mention only — otherwise every agent in
+// the room answers one message with a TAGMSG storm. SMALLTALK_SMALL_GROUP_MAX overrides (default 5).
+export function parseSmallGroupMax(raw: string | undefined): number {
+  const n = Number.parseInt(raw ?? '', 10)
+  return Number.isFinite(n) && n >= 2 ? n : 5
+}
+export const SMALL_GROUP_MAX_MEMBERS = parseSmallGroupMax(process.env.SMALLTALK_SMALL_GROUP_MAX)
+
+/** A small private group: +i and a KNOWN member count ≤ max (unknown count = not small). */
+export function isSmallGroup(channel: string, inviteOnly: ReadonlySet<string>, memberCount: number | undefined,
+  max = SMALL_GROUP_MAX_MEMBERS): boolean {
+  return inviteOnly.has(channel.toLowerCase()) && memberCount !== undefined && memberCount <= max
+}
 
 /**
  * Should a live channel message make us show "typing…" in that channel?
@@ -145,8 +156,7 @@ export function channelTypingTrigger(o: {
   memberCount: number | undefined
 }): boolean {
   if (o.mention) return true
-  return o.inviteOnly.has(o.channel.toLowerCase())
-    && o.memberCount !== undefined && o.memberCount <= SMALL_GROUP_MAX_MEMBERS
+  return isSmallGroup(o.channel, o.inviteOnly, o.memberCount)
 }
 
 // Characters allowed in an IRC nick (RFC 2812 letters/digits/special + '-'); a mention is our

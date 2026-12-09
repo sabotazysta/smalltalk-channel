@@ -27,8 +27,8 @@ import { join } from 'path'
 import { ConnectionPool, type Connection } from './connection-pool.js'
 import { verifyMessage, signMessage, preloadIdentityKey, verificationPrefix, resolveOperatorAccounts, type VerificationResult } from './verify.js'
 import { classifyAccount, parseChannelList, parseFlag, resolveHumanAccounts, summaryContent, type HumanFlag } from './human'
-import { parseWhoisChannels, unionChannels } from './channels.js'
-import { TypingTracker, channelTypingTrigger, applyChannelModes, isMention } from './typing.js'
+import { parseWhoisChannels, unionChannels, sameNick } from './channels.js'
+import { TypingTracker, channelTypingTrigger, applyChannelModes, isMention, isSmallGroup } from './typing.js'
 import { loadDmState, saveDmState, markDelivered, runDmReplay, acquireLock, releaseLock, REPLAY_MARKER, type DmState, type DmMessage } from './dm-replay.js'
 
 // ---------------------------------------------------------------------------
@@ -302,6 +302,11 @@ type ConnState = {
   channelThrottle: Map<string, ThrottleEntry>
   typing: TypingTracker
   inviteOnly: Set<string>  // lowercased channels currently +i (from MODE replies/changes)
+  infoAsked: Map<string, number>  // lowercased channel -> when a MODE/NAMES query was scheduled (since (re)connect)
+  modesKnown: Set<string>  // lowercased channels whose full mode set (324) we have seen since (re)connect
+  membershipRefresh: Promise<string[] | null> | null  // the one WHOIS-self in flight (dedupes all callers)
+  notMember: Map<string, number>  // channel -> until (ms): the server said we're not in it; don't re-ask per line
+  reconcileTimer: ReturnType<typeof setInterval> | null
   dm: DmState | null | undefined  // undefined = not loaded yet; null = no state on disk (first run)
   dmReplayRunning: boolean
   dmReplayAgain: boolean
@@ -338,6 +343,11 @@ function getState(host: string, port: number): ConnState {
       channelThrottle: new Map(),
       typing: new TypingTracker({ enabled: IRC_TYPING }),
       inviteOnly: new Set(),
+      infoAsked: new Map(),
+      modesKnown: new Set(),
+      membershipRefresh: null,
+      notMember: new Map(),
+      reconcileTimer: null,
       dm: undefined,
       dmReplayRunning: false,
       dmReplayAgain: false,
@@ -368,8 +378,10 @@ function currentNick(conn: Connection): string {
 // per CHANNEL_INFO_SPACING_MS, so a reconnect with many channels doesn't burst the server.
 const CHANNEL_INFO_SPACING_MS = 300
 function queryChannelInfo(conn: Connection, channels: Iterable<string>): void {
+  const asked = getState(conn.config.host, conn.config.port).infoAsked
   let i = 0
   for (const ch of channels) {
+    asked.set(ch.toLowerCase(), Date.now() + CHANNEL_INFO_SPACING_MS * i)
     const t = setTimeout(() => {
       try {
         conn.client.raw('MODE', ch)
@@ -407,6 +419,7 @@ function emitHighPriority(opts: {
   human: HumanFlag
   shared?: boolean
   replayed?: boolean
+  smallGroup?: boolean
 }) {
   void mcp.notification({
     method: 'notifications/claude/channel',
@@ -422,6 +435,7 @@ function emitHighPriority(opts: {
         ...humanMeta(opts.account, opts.human),
         ...(opts.shared !== undefined ? { shared_channel: opts.shared ? 'true' : 'false' } : {}),
         ...(opts.replayed ? { replayed: 'true' } : {}),
+        ...(opts.smallGroup ? { small_group: 'true' } : {}),
       },
     },
   })
@@ -564,10 +578,13 @@ async function handleMessage(conn: Connection, event: {
 
   const { verifiedPrefix, account, human } = await classifySender(event.tags, event.nick, event.target, event.message, source)
 
-  // Only forward from joined channels
-  if (!st.joinedChannels.has(targetLower)) return
+  // Only forward from joined channels — but never drop a channel the SERVER put us in without a JOIN
+  // line we recognised (server-side join, always-on, forced nick): ask it once, then deliver.
+  if (!st.joinedChannels.has(targetLower) && !(await confirmMembership(conn, targetLower))) return
 
   const channel = event.target
+  // +i and member count decide the small-group tier: wait (bounded) for a MODE/NAMES just asked
+  if (!st.modesKnown.has(targetLower) && !SHARED_CHANNELS.has(targetLower)) await awaitChannelInfo(conn, targetLower)
 
   // Receipt signal for channels, addressed messages only: a mention, or a small +i group.
   const mentioned = isMention(event.message, myNick)
@@ -608,6 +625,10 @@ async function handleMessage(conn: Connection, event: {
   }
 
   const shared = SHARED_CHANNELS.has(targetLower)
+  // A small private group (+i, ≤ SMALLTALK_SMALL_GROUP_MAX members, us included): a human's line
+  // there is high like anywhere outside the shared channels, marked meta.small_group. Agent lines
+  // keep the normal throttled handling, so two agents in one group can't wake each other in a loop.
+  const smallGroup = isSmallGroup(targetLower, st.inviteOnly, st.channelUsers.get(targetLower)?.size)
 
   // TIER 1: a human's line, at once — except in the shared channels (#general, #dev) unless
   // SMALLTALK_HUMAN_HIGH_SHARED: there it rides in the summary below (shown in preference to agent
@@ -623,6 +644,7 @@ async function handleMessage(conn: Connection, event: {
       account,
       human,
       shared,
+      smallGroup,
     })
     return
   }
@@ -858,6 +880,12 @@ pool.onRegistered = (conn) => {
   queryChannelInfo(conn, channelsToJoin)
   // Fire-and-forget: never gate registration on the server answering.
   void seedChannelsFromServer(conn)
+  // ...and again every RECONCILE_MS: a server-side join (Talk group, SAJOIN) may come with no JOIN line
+  if (st.reconcileTimer) clearInterval(st.reconcileTimer)
+  st.reconcileTimer = setInterval(() => {
+    if (conn.status === 'connected') void refreshMembership(conn, 'RECONCILE')
+  }, RECONCILE_MS)
+  st.reconcileTimer.unref?.()
   // DMs that arrived while we were away (ergo always-on stores them; nothing replays them)
   void replayMissedDms(conn)
 }
@@ -883,47 +911,115 @@ pool.onRegistered = (conn) => {
 const WHOIS_SEED_TIMEOUT_MS = 10_000
 
 async function seedChannelsFromServer(conn: Connection): Promise<void> {
-  try {
-    const raw = await pool.whoisOwnChannels(conn, WHOIS_SEED_TIMEOUT_MS)
-    if (raw === null) {
-      process.stderr.write(
-        `smalltalk: [${normalizeHost(conn.config.host)}] no WHOIS 319 within ` +
-        `${WHOIS_SEED_TIMEOUT_MS}ms — channel membership left untouched\n`
-      )
-      logConnEvent(`WHOIS_SEED_NONE nick=${conn.config.nick} host=${conn.config.host}:${conn.config.port}`)
-      return
-    }
+  await refreshMembership(conn, 'WHOIS_SEED')
+}
 
-    const discovered = parseWhoisChannels(raw)
-    const st = getState(conn.config.host, conn.config.port)
-    const before = new Set(st.joinedChannels)
-    const merged = unionChannels(st.joinedChannels, conn.config.channels ?? [], discovered)
-    st.joinedChannels = new Set(merged)
+// Periodic re-ask (default 10 min). One WHOIS per connection per period — no storm.
+const RECONCILE_MS = Math.max(1000, Number.parseInt(process.env.SMALLTALK_RECONCILE_MS ?? '', 10) || 600_000)
+// A channel the server said we're NOT in: not re-asked on every line it sends (spoofed/stray traffic).
+const NOT_MEMBER_TTL_MS = 10 * 60_000
 
-    const added = merged.filter((c) => !before.has(c))
-    queryChannelInfo(conn, added)  // +i and member count for channel typing
-    if (added.length > 0) {
-      persistJoinedChannels(connKey(conn.config.host, conn.config.port), st.joinedChannels)
+/**
+ * WHOIS self -> union into joinedChannels (persisted), MODE/NAMES for what's new. Returns the channels
+ * the server reported, or null (no 319 in time: "learned nothing"). Concurrent callers share ONE
+ * WHOIS in flight.
+ */
+function refreshMembership(conn: Connection, label: string): Promise<string[] | null> {
+  const st = getState(conn.config.host, conn.config.port)
+  if (st.membershipRefresh) return st.membershipRefresh
+  const run = (async (): Promise<string[] | null> => {
+    try {
+      const raw = await pool.whoisOwnChannels(conn, WHOIS_SEED_TIMEOUT_MS)
+      if (raw === null) {
+        process.stderr.write(
+          `smalltalk: [${normalizeHost(conn.config.host)}] no WHOIS 319 within ` +
+          `${WHOIS_SEED_TIMEOUT_MS}ms — channel membership left untouched\n`
+        )
+        logConnEvent(`${label}_NONE nick=${conn.config.nick} host=${conn.config.host}:${conn.config.port}`)
+        return null
+      }
+
+      const discovered = parseWhoisChannels(raw)
+      const before = new Set(st.joinedChannels)
+      const merged = unionChannels(st.joinedChannels, conn.config.channels ?? [], discovered)
+      st.joinedChannels = new Set(merged)
+      for (const c of discovered) st.notMember.delete(c)
+
+      const added = merged.filter((c) => !before.has(c))
+      queryChannelInfo(conn, added)  // +i and member count (typing, small groups)
+      if (added.length > 0) {
+        persistJoinedChannels(connKey(conn.config.host, conn.config.port), st.joinedChannels)
+      }
+      if (label !== 'RECONCILE' || added.length > 0) {
+        process.stderr.write(
+          `smalltalk: [${normalizeHost(conn.config.host)}] ${label}: server reports ` +
+          `${discovered.length} channel(s), ${added.length} new to us` +
+          `${added.length ? ` (${added.join(', ')})` : ''}\n`
+        )
+        logConnEvent(
+          `${label} nick=${conn.config.nick} host=${conn.config.host}:${conn.config.port} ` +
+          `fromServer=${discovered.length} added=${added.length} total=${merged.length}`
+        )
+      }
+      return discovered
+    } catch (e) {
+      // An enhancement; a failure here must never take the bridge down.
+      process.stderr.write(`smalltalk: WARNING WHOIS channel refresh failed: ${e}\n`)
+      return null
+    } finally {
+      st.membershipRefresh = null
     }
-    process.stderr.write(
-      `smalltalk: [${normalizeHost(conn.config.host)}] WHOIS seed: server reports ` +
-      `${discovered.length} channel(s), ${added.length} new to us` +
-      `${added.length ? ` (${added.join(', ')})` : ''}\n`
-    )
-    logConnEvent(
-      `WHOIS_SEED nick=${conn.config.nick} host=${conn.config.host}:${conn.config.port} ` +
-      `fromServer=${discovered.length} added=${added.length} total=${merged.length}`
-    )
-  } catch (e) {
-    // Seeding is an enhancement; a failure here must never take the bridge down.
-    process.stderr.write(`smalltalk: WARNING WHOIS channel seed failed: ${e}\n`)
+  })()
+  st.membershipRefresh = run
+  return run
+}
+
+/**
+ * A channel message for a channel we don't have in joinedChannels. The server only sends channel
+ * traffic to members, so this means we were put there without a JOIN line we recognised. Ask the
+ * server (WHOIS self, shared with any refresh in flight); deliver when it lists the channel, or when
+ * it told us nothing (no 319 in time — the server's own delivery is the better evidence then).
+ * Drop only on an explicit "not listed", and remember that for NOT_MEMBER_TTL_MS.
+ */
+async function confirmMembership(conn: Connection, ch: string): Promise<boolean> {
+  const st = getState(conn.config.host, conn.config.port)
+  const until = st.notMember.get(ch)
+  if (until !== undefined && until > Date.now()) return false
+  const discovered = await refreshMembership(conn, 'MEMBERSHIP_CHECK')
+  if (st.joinedChannels.has(ch)) return true
+  if (discovered === null) {
+    process.stderr.write(`smalltalk: message in ${ch}, not in our channel list and WHOIS unanswered — delivering anyway\n`)
+    return true
+  }
+  st.notMember.set(ch, Date.now() + NOT_MEMBER_TTL_MS)
+  process.stderr.write(`smalltalk: dropped messages in ${ch}: the server does not list us there (not re-checked for ${NOT_MEMBER_TTL_MS / 60_000} min)\n`)
+  logConnEvent(`NOT_MEMBER nick=${conn.config.nick} host=${conn.config.host}:${conn.config.port} channel=${ch}`)
+  return false
+}
+
+// Wait (bounded) until MODE (324) and NAMES for `ch` are in; asks for them if nobody has yet. Only
+// right after a query: a channel whose 324 never comes delays at most the lines of those 3 s.
+const CHANNEL_INFO_WAIT_MS = 3000
+async function awaitChannelInfo(conn: Connection, ch: string): Promise<void> {
+  const st = getState(conn.config.host, conn.config.port)
+  const asked = st.infoAsked.get(ch)
+  if (asked === undefined) queryChannelInfo(conn, [ch])
+  const end = (asked ?? Date.now()) + CHANNEL_INFO_WAIT_MS
+  while (Date.now() < end && !(st.modesKnown.has(ch) && st.channelUsers.has(ch))) {
+    await new Promise((r) => setTimeout(r, 50))
   }
 }
 
 pool.onMessage = (conn, event) => { void handleMessage(conn, event) }
 
+// Ours: the nick the server knows us by OR the configured one, case-insensitively (ergo's
+// force-nick-equals-account registers IRC_NICK=Chilli as `chilli`).
+function isSelf(conn: Connection, nick: string): boolean {
+  return sameNick(nick, currentNick(conn), conn.config.nick)
+}
+
 pool.onJoin = (conn, event) => {
-  if (event.nick === conn.config.nick) {
+  if (isSelf(conn, event.nick)) {
     const st = getState(conn.config.host, conn.config.port)
     st.joinedChannels.add(event.channel.toLowerCase())
     persistJoinedChannels(connKey(conn.config.host, conn.config.port), st.joinedChannels)
@@ -943,7 +1039,7 @@ pool.onJoin = (conn, event) => {
 pool.onPart = (conn, event) => {
   const st = getState(conn.config.host, conn.config.port)
   const ch = event.channel.toLowerCase()
-  if (event.nick === conn.config.nick) {
+  if (isSelf(conn, event.nick)) {
     st.joinedChannels.delete(ch)
     persistJoinedChannels(connKey(conn.config.host, conn.config.port), st.joinedChannels)
     forgetChannel(st, ch)
@@ -955,6 +1051,8 @@ pool.onPart = (conn, event) => {
 // We left `ch`: its +i flag and member list are no longer ours to know (re-learned on rejoin).
 function forgetChannel(st: ConnState, ch: string): void {
   st.inviteOnly.delete(ch)
+  st.modesKnown.delete(ch)
+  st.infoAsked.delete(ch)
   st.channelUsers.delete(ch)
 }
 
@@ -965,7 +1063,7 @@ pool.onQuit = (conn, event) => {
 pool.onKick = (conn, event) => {
   const st = getState(conn.config.host, conn.config.port)
   const ch = event.channel.toLowerCase()
-  if (event.kicked === conn.config.nick) {
+  if (isSelf(conn, event.kicked)) {
     st.joinedChannels.delete(ch)
     persistJoinedChannels(connKey(conn.config.host, conn.config.port), st.joinedChannels)
     forgetChannel(st, ch)
@@ -987,7 +1085,9 @@ pool.onUserlist = (conn, event) => {
 }
 
 pool.onChannelModes = (conn, event) => {
-  applyChannelModes(getState(conn.config.host, conn.config.port).inviteOnly, event.channel, event.modes, event.full)
+  const st = getState(conn.config.host, conn.config.port)
+  applyChannelModes(st.inviteOnly, event.channel, event.modes, event.full)
+  if (event.full) st.modesKnown.add(event.channel.toLowerCase())
 }
 
 pool.onTopic = (conn, event) => {
@@ -1034,7 +1134,11 @@ pool.onClose = (conn) => {
   )
   // Don't clear joinedChannels — they're needed for rejoin after auto-reconnect.
   // Do clear +i flags: modes can change while we're away; re-queried on registration.
-  getState(conn.config.host, conn.config.port).inviteOnly.clear()
+  const st = getState(conn.config.host, conn.config.port)
+  st.inviteOnly.clear()
+  st.modesKnown.clear()
+  st.infoAsked.clear()
+  if (st.reconcileTimer) { clearInterval(st.reconcileTimer); st.reconcileTimer = null }
   // Status is already set to 'disconnected' by the connection pool
 }
 

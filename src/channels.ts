@@ -112,3 +112,16 @@ export function unionChannels(...sources: Array<Iterable<string> | null | undefi
   }
   return out
 }
+
+/**
+ * Is `nick` one of OUR nicks? IRC nicks are case-insensitive, and the server may register us under
+ * a different case than configured: ergo with force-nick-equals-account turns IRC_NICK=Chilli into
+ * `chilli` (the account name). Comparing the JOIN echo `chilli` to the configured `Chilli` with
+ * `===` took our own join for someone else's — the channel was never added and every message in it
+ * was dropped (chilli, #chilli-x-morswin-x-wilk, 2026-12-09). Pass the current AND configured nick.
+ */
+export function sameNick(nick: string | undefined, ...ours: Array<string | undefined>): boolean {
+  if (!nick) return false
+  const n = nick.toLowerCase()
+  return ours.some((o) => !!o && o.toLowerCase() === n)
+}

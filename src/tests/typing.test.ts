@@ -4,7 +4,7 @@
 import { test, expect, describe } from 'bun:test'
 import {
   TypingTracker, isServiceNick, defaultShouldAck, channelTypingTrigger, applyChannelModes, isMention,
-  SMALL_GROUP_MAX_MEMBERS, type TypingClient,
+  SMALL_GROUP_MAX_MEMBERS, isSmallGroup, parseSmallGroupMax, type TypingClient,
 } from '../typing'
 
 function fakeClient(caps: string[] = ['message-tags']) {
@@ -370,5 +370,21 @@ describe('isMention', () => {
     expect(isMention('bandit: hi', 'bandit_')).toBe(false)
     expect(isMention('bandit_: hi', 'bandit_')).toBe(true)
     expect(isMention('anything', '')).toBe(false)
+  })
+})
+
+describe('small private group', () => {
+  test('default is 5 members (us included), env overrides, junk falls back', () => {
+    expect(parseSmallGroupMax(undefined)).toBe(5)
+    expect(parseSmallGroupMax('8')).toBe(8)
+    expect(parseSmallGroupMax('x')).toBe(5)
+    expect(parseSmallGroupMax('1')).toBe(5)
+  })
+  test('+i and a known count <= max; unknown count or public = not small', () => {
+    const inviteOnly = new Set(['#grp'])
+    expect(isSmallGroup('#GRP', inviteOnly, 5, 5)).toBe(true)
+    expect(isSmallGroup('#grp', inviteOnly, 6, 5)).toBe(false)
+    expect(isSmallGroup('#grp', inviteOnly, undefined, 5)).toBe(false)
+    expect(isSmallGroup('#pub', inviteOnly, 2, 5)).toBe(false)
   })
 })

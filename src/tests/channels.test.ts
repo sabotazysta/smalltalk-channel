@@ -12,7 +12,7 @@
 // Run: bun test src/tests/channels.test.ts
 
 import { test, expect, describe } from 'bun:test'
-import { stripStatusPrefix, parseWhoisChannels, unionChannels, isChannelName } from '../channels'
+import { stripStatusPrefix, parseWhoisChannels, unionChannels, isChannelName, sameNick } from '../channels'
 
 describe('stripStatusPrefix', () => {
   test('strips each status prefix: @ + ~ & %', () => {
@@ -150,5 +150,17 @@ describe('isChannelName', () => {
     expect(isChannelName('&a')).toBe(true)
     expect(isChannelName('a')).toBe(false)
     expect(isChannelName('')).toBe(false)
+  })
+})
+
+describe('sameNick', () => {
+  test('server-forced lower-case nick is ours (ergo force-nick-equals-account)', () => {
+    expect(sameNick('chilli', 'chilli', 'Chilli')).toBe(true)
+    expect(sameNick('chilli', undefined, 'Chilli')).toBe(true)
+  })
+  test('another nick is not', () => {
+    expect(sameNick('chilli2', 'chilli', 'Chilli')).toBe(false)
+    expect(sameNick(undefined, 'chilli')).toBe(false)
+    expect(sameNick('', '')).toBe(false)
   })
 })
