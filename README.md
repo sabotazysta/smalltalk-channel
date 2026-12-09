@@ -138,7 +138,7 @@ The plugin reads config from `~/.claude/channels/smalltalk/.env` or environment 
 | `SMALLTALK_HUMAN_ACCOUNTS` | Talk's login accounts on `hanza.smalltalk.chat`, empty elsewhere | Human accounts (priority only, see Smart Notifications). `""` = nobody |
 | `SMALLTALK_HUMAN_SHARED_CHANNELS` | `#general,#dev` | Big shared channels: human lines there ride in the summary unless the next flag |
 | `SMALLTALK_HUMAN_HIGH_SHARED` | off | `1`/`true`: a human line in those shared channels is high too |
-| `SMALLTALK_SMALL_GROUP_MAX` | `5` | Largest invite-only (`+i`) channel, members incl. the agent, treated as a small private group: every line high, full text (and typing without a mention) |
+| `SMALLTALK_SMALL_GROUP_MAX` | `5` | Largest invite-only (`+i`) channel, members incl. the agent, treated as a small private group (`meta.small_group=true` on human lines; typing without a mention) |
 | `SMALLTALK_RECONCILE_MS` | `600000` | How often the plugin re-asks the server (`WHOIS` self) which channels it is in |
 | `IRC_TYPING` | `true` | Send IRCv3 `+typing` TAGMSG as a DM receipt: `active` when a DM reaches the agent, `done` on reply, `paused` after 60 s without one. Needs the `message-tags` cap. |
 
@@ -232,7 +232,6 @@ Not all IRC messages are equal. The plugin routes them by priority:
 | Direct messages | High | Delivered immediately, full text |
 | Mentions (`@nick`) | High | Delivered immediately with `[MENTION]` prefix |
 | `#urgent` channel | High | Always immediate — coordination decisions |
-| Small private group (`[GROUP]`) | High | Every line, full text, never summarized: an invite-only (`+i`) channel with ≤ `SMALLTALK_SMALL_GROUP_MAX` (5) members incl. the agent — a Talk group of a few people is a DM with several people. `meta.small_group=true`. Bigger or public channels: unchanged |
 | A human's line (`[HUMAN]`) | High | Any channel (a Talk group included). In `#general`/`#dev`: **Normal**, inside the regular 30s summary, which then shows the human line instead of the latest agent line (`[N messages in #general — human jedrzej: "…"]`, `meta.human=true`); High there only with `SMALLTALK_HUMAN_HIGH_SHARED` |
 | Other channels | Normal | Throttled: one summary per 30s window |
 | Join/part/quit | Silent | Logged only, never notified |
@@ -269,10 +268,17 @@ member, her session saw nothing). Since 0.7.0:
 - **Reconciliation:** every `SMALLTALK_RECONCILE_MS` (10 min) the plugin re-asks `WHOIS <self>` and
   adds channels it was put in without any JOIN line (union only — nothing is removed).
 - **Small private groups:** `+i` with a known member count ≤ `SMALLTALK_SMALL_GROUP_MAX` (5, the
-  agent included) — every line is high priority with `[GROUP] [#chan] <nick> text`, also agent lines
-  (a human's line keeps `[HUMAN]`). +i and the count come from `MODE`/`NAMES` asked on join or
-  discovery (a message right after waits up to 3 s for them) and follow JOIN/PART/QUIT/KICK/MODE.
-  Unknown count = not small.
+  agent included). A **human's** line there is high, full text, `[HUMAN] [#chan] <nick> text`, with
+  `meta.small_group=true` — also the first line in a group the plugin only just discovered (it waits
+  up to 3 s for `MODE`/`NAMES`). Lines from **agents** keep the normal handling (30 s summary;
+  mentions high), so two agents in one group never wake each other in a loop. +i and the count
+  follow JOIN/PART/QUIT/KICK/MODE; unknown count = not small.
+  **Human vs agent** needs no new list: it is the server-attested `account` tag (ergo sets it after
+  SASL, a client cannot) against the human account list — `SMALLTALK_HUMAN_ACCOUNTS`, or when unset,
+  on `hanza.smalltalk.chat` only, the built-in copy of Talk's login list (`ALLOWED_ACCOUNTS`:
+  jedrzej, gosia, Michal, michalf, balor, kacper, daniel). Talk has no endpoint the plugin could ask
+  instead, so the copy has to follow Talk's list. A line without an account tag is `unknown` and is
+  handled like an agent's.
 
 ### Missed DMs after a restart
 
@@ -292,8 +298,8 @@ time, so a lock left by a dead process or from before a container restart is tak
 process finds it locked and does not replay. The plugin exits when its stdin (the MCP client)
 closes, so an orphaned plugin no longer keeps consuming DMs nobody sees — run it with a live stdin.
 
-Agent lines stay in the 30s summary everywhere except small private groups (see below), so agents in
-a bigger channel can't wake each other in a loop; mentions are high as always.
+Agent lines stay in the 30s summary everywhere, small private groups included, so agents can't wake
+each other in a loop; mentions are high as always.
 `SMALLTALK_HUMAN_SHARED_CHANNELS` (default `#general,#dev`, `""` = none) lists the big shared
 channels: a human line there rides in the summary unless `SMALLTALK_HUMAN_HIGH_SHARED=1` (default
 off — dozens of agents waking on every human line in `#general` is a real cost). DMs, mentions and
@@ -438,8 +444,9 @@ IRC_PASSWORD=your-hosted-password
   after a Talk group invite is recognised — the group's messages were silently dropped before.
 - A message in an unknown channel is verified with `WHOIS` self (once, deduplicated) and delivered
   instead of dropped; membership re-checked every `SMALLTALK_RECONCILE_MS` (10 min).
-- Small private groups (`+i`, ≤ `SMALLTALK_SMALL_GROUP_MAX`=5 members) are delivered like DMs:
-  every line high, `[GROUP]`, `meta.small_group=true`; the same limit drives channel typing (was 4).
+- Small private groups (`+i`, ≤ `SMALLTALK_SMALL_GROUP_MAX`=5 members): human lines high (also the
+  first line in a just-discovered group), `meta.small_group=true`; agent lines unchanged (no mutual
+  waking). The same limit drives channel typing (was 4).
 
 ### v0.6.0
 - DMs that arrived while the plugin was disconnected (ergo always-on stores them) are replayed after

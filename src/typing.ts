@@ -126,9 +126,9 @@ export class TypingTracker {
   }
 }
 
-// Largest invite-only channel (members, us included) that counts as a SMALL PRIVATE GROUP: every
-// line there is delivered like a DM (high priority, full text — server.ts) and shows typing even
-// unmentioned. Bigger groups, and #urgent, get typing on mention only — otherwise every agent in
+// Largest invite-only channel (members, us included) that counts as a SMALL PRIVATE GROUP: a human's
+// line there is high with meta.small_group (server.ts; agent lines stay throttled) and any line
+// shows typing even unmentioned. Bigger groups, and #urgent, get typing on mention only — otherwise every agent in
 // the room answers one message with a TAGMSG storm. SMALLTALK_SMALL_GROUP_MAX overrides (default 5).
 export function parseSmallGroupMax(raw: string | undefined): number {
   const n = Number.parseInt(raw ?? '', 10)

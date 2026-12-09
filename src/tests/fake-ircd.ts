@@ -73,7 +73,7 @@ export class FakeIrcd {
     const arg = (rest[0] ?? '').replace(/^:/, '')
     switch (cmd.toUpperCase()) {
       case 'CAP':
-        if (rest[0] === 'LS') this.send(':fake CAP * LS :sasl server-time message-tags batch')
+        if (rest[0] === 'LS') this.send(':fake CAP * LS :sasl server-time message-tags batch account-tag')
         else if (rest[0] === 'REQ') this.send(`:fake CAP * ACK ${rest.slice(1).join(' ')}`)
         else if (rest[0] === 'END') {
           this.send(`:fake 001 ${me} :Welcome ${me}`)

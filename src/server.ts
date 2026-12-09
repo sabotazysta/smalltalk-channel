@@ -625,6 +625,10 @@ async function handleMessage(conn: Connection, event: {
   }
 
   const shared = SHARED_CHANNELS.has(targetLower)
+  // A small private group (+i, ≤ SMALLTALK_SMALL_GROUP_MAX members, us included): a human's line
+  // there is high like anywhere outside the shared channels, marked meta.small_group. Agent lines
+  // keep the normal throttled handling, so two agents in one group can't wake each other in a loop.
+  const smallGroup = isSmallGroup(targetLower, st.inviteOnly, st.channelUsers.get(targetLower)?.size)
 
   // TIER 1: a human's line, at once — except in the shared channels (#general, #dev) unless
   // SMALLTALK_HUMAN_HIGH_SHARED: there it rides in the summary below (shown in preference to agent
@@ -640,24 +644,7 @@ async function handleMessage(conn: Connection, event: {
       account,
       human,
       shared,
-    })
-    return
-  }
-
-  // TIER 1: a small private group (+i, ≤ SMALLTALK_SMALL_GROUP_MAX members, us included) is a DM
-  // with a few people: every line at once, full text, never folded into a summary.
-  if (isSmallGroup(targetLower, st.inviteOnly, st.channelUsers.get(targetLower)?.size)) {
-    emitHighPriority({
-      content: `${prefix}${verifiedPrefix}[GROUP] [${channel}] <${event.nick}> ${event.message}`,
-      channel,
-      nick: event.nick,
-      ts,
-      mention: false,
-      source,
-      account,
-      human,
-      shared,
-      smallGroup: true,
+      smallGroup,
     })
     return
   }
