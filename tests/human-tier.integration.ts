@@ -13,8 +13,9 @@
  *      preference to hbot's later line (meta.human true) — no extra notification; with
  *      SMALLTALK_HUMAN_HIGH_SHARED=1 it is HIGH. A human line in a non-shared channel is HIGH.
  *   2. #hgrp: +is group made by hhuman (like Talk's "Nowa grupa") -> hhuman's line HIGH; hbot's line
- *      normal (agents don't wake each other); hbot's mention of hagent HIGH.
- *   3. #bgrp: +is group made by hbot -> hbot's line normal, hhuman's line HIGH.
+ *      HIGH too as [GROUP] (3 members = a small private group, delivered like a DM since 0.7.0);
+ *      hbot's mention of hagent HIGH.
+ *   3. #bgrp: +is group made by hbot -> hbot's line HIGH [GROUP] (small group), hhuman's line HIGH.
  *   4. A DM from hhuman carries meta.human true, unchanged [DM from ...] content, no [verified-operator].
  * The plugin runs with HOME set to a temp dir: it must never read or write the real
  * ~/.claude/channels/smalltalk (.env, joined-channels.json).
@@ -147,13 +148,13 @@ async function main() {
   const hg = find('human line in a human group')
   ok('human line in a human\'s group is high', hg?.meta?.priority === 'high' && String(hg?.content).includes(`[HUMAN] [${HGRP}] <hhuman>`) && hg?.meta?.shared_channel === 'false', JSON.stringify(hg))
   const g = find('bot line in a human group')
-  ok('agent line in a human\'s group is NOT high (throttled)', g?.meta?.priority === 'normal' && g?.meta?.human === 'false' && g?.meta?.shared_channel === 'false', JSON.stringify(g))
+  ok('agent line in a small group is high [GROUP] (0.7.0)', g?.meta?.priority === 'high' && String(g?.content).includes(`[GROUP] [${HGRP}] <hbot>`) && g?.meta?.human === 'false', JSON.stringify(g))
   const gm = find('bot mentions the agent')
   ok('a mention in that group is still high', gm?.meta?.priority === 'high' && String(gm?.content).includes('[MENTION]'), JSON.stringify(gm))
   const hb = find('human line in a bot group')
   ok('human line outside the shared channels is high', hb?.meta?.priority === 'high' && String(hb?.content).includes(`[HUMAN] [${BGRP}] <hhuman>`), JSON.stringify(hb))
   const bg = find('bot line in a bot group')
-  ok('agent line in an agent\'s group stays normal', bg?.meta?.priority === 'normal' && bg?.meta?.human === 'false', JSON.stringify(bg))
+  ok('agent line in an agent\'s small group is high [GROUP] (0.7.0)', bg?.meta?.priority === 'high' && bg?.meta?.small_group === 'true', JSON.stringify(bg))
   const dm = find('human dm')
   ok('DM high, content unchanged, meta.human=true', dm?.meta?.priority === 'high' && dm?.content === '[DM from hhuman]: human dm' && dm?.meta?.human === 'true', JSON.stringify(dm))
   ok('HUMAN is not OPERATOR: no [verified-operator] anywhere', !p.notes.some((n) => String(n.content).includes('[verified-operator]')), JSON.stringify(p.notes.map((n) => n.content)))

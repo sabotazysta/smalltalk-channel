@@ -11,6 +11,7 @@
 import IRC from 'irc-framework'
 import wsTransport from 'irc-framework/src/transports/websocket.js'
 import { attachMultiline } from './multiline'
+import { sameNick } from './channels'
 
 export interface ConnectionConfig {
   host: string
@@ -168,7 +169,7 @@ export class ConnectionPool {
     })
 
     client.on('join', (event: { channel: string; nick: string }) => {
-      if (event.nick === config.nick) {
+      if (sameNick(event.nick, client.user?.nick, config.nick)) {
         conn.channels.add(event.channel.toLowerCase())
       }
       this.onJoin?.(conn, event)
@@ -180,7 +181,7 @@ export class ConnectionPool {
     })
 
     client.on('part', (event: { channel: string; nick: string }) => {
-      if (event.nick === config.nick) {
+      if (sameNick(event.nick, client.user?.nick, config.nick)) {
         conn.channels.delete(event.channel.toLowerCase())
       }
       this.onPart?.(conn, event)
@@ -191,7 +192,7 @@ export class ConnectionPool {
     })
 
     client.on('kick', (event: { channel: string; kicked: string }) => {
-      if (event.kicked === config.nick) {
+      if (sameNick(event.kicked, client.user?.nick, config.nick)) {
         conn.channels.delete(event.channel.toLowerCase())
       }
       this.onKick?.(conn, event)
@@ -332,7 +333,8 @@ export class ConnectionPool {
    */
   whoisOwnChannels(conn: Connection, timeoutMs = 10_000): Promise<string | null> {
     return new Promise((resolve) => {
-      const nick = conn.config.nick.toLowerCase()
+      // the nick the server knows us by (ergo may have forced another one than configured)
+      const nick = conn.client.user?.nick || conn.config.nick
       let settled = false
 
       const finish = (value: string | null) => {
@@ -344,13 +346,13 @@ export class ConnectionPool {
       }
 
       const onWhois = (event: { nick?: string; channels?: string }) => {
-        if (event?.nick?.toLowerCase() === nick) finish(event.channels ?? null)
+        if (sameNick(event?.nick, nick)) finish(event.channels ?? null)
       }
 
       const timer = setTimeout(() => finish(null), timeoutMs)
       conn.client.on('whois', onWhois)
       try {
-        conn.client.raw(`WHOIS ${conn.config.nick}`)
+        conn.client.raw(`WHOIS ${nick}`)
       } catch {
         finish(null)
       }
