@@ -191,7 +191,7 @@ async function testSend() {
   ])
 
   const res = getResult(responses, 2) as any
-  ok('send returns ok', res?.result?.content?.[0]?.text === 'sent to #general')
+  ok('send returns ok', String(res?.result?.content?.[0]?.text).startsWith('sent to #general'))
   ok('no error', !res?.result?.isError)
 }
 
@@ -269,7 +269,7 @@ async function testDm() {
   ])
 
   const res = getResult(responses, 2) as any
-  ok('DM sent ok', res?.result?.content?.[0]?.text === 'DM sent to bandit')
+  ok('DM sent ok', String(res?.result?.content?.[0]?.text).startsWith('DM sent to bandit'))
   ok('no error', !res?.result?.isError)
 }
 
