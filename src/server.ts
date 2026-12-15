@@ -216,7 +216,7 @@ type PendingNames = {
 import { getEventTs, formatHistoryMessage, type HistoryMessage } from './format'
 import { NESTED_MULTILINE_TAG, appendMultilinePiece } from './multiline'
 import { buildSendParts } from './send-parts'
-import { watchForRejection, rejectionMessage } from './send-ack'
+import { sendWithAck, rejectionMessage } from './send-ack'
 // Okno oczekiwania na numeryk odmowy po PRIVMSG (O50). IRC nie ma pozytywnego ACK:
 // serwer milczy przy sukcesie, odpowiada numerykiem przy odrzuceniu. 400 ms wystarcza
 // dla lokalnego Ergo (odpowiada w jednostkach ms) i nie zauwazalnie opoznia wysylke.
@@ -1474,13 +1474,14 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
         // Every part numbered [k/n] across the whole series (O40/O51, see send-parts.ts).
         // Nasluch odmowy startuje PRZED wysylka — Ergo odpowiada 404 w jednostkach ms,
         // wiec podlaczenie sie po `say()` gubi czesc odmow (O50).
-        const rejWatch = watchForRejection(conn.client as never, channel, SEND_GRACE_MS)
+        // sendWithAck: nasluch przed wysylka, zwalniany w finally takze gdy say() rzuci.
         const parts = buildSendParts(text)
-        for (const line of parts) {
-          const tags = signMessage(conn.config.nick, channel, line)
-          conn.client.say(channel, line, tags ?? undefined)
-        }
-        const rejection = await rejWatch.settle()
+        const rejection = await sendWithAck(conn.client as never, channel, SEND_GRACE_MS, () => {
+          for (const line of parts) {
+            const tags = signMessage(conn.config.nick, channel, line)
+            conn.client.say(channel, line, tags ?? undefined)
+          }
+        })
         if (rejection) throw new Error(rejectionMessage(rejection, channel))
         // „brak odmowy" NIE jest dowodem dostarczenia — IRC nie daje pozytywnego ACK.
         // Liczba czesci wraca do wolajacego, zeby dalo sie ja porownac z odebranym (O40).
@@ -1497,13 +1498,14 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
         // so the relayed line stays under the IRC 512-byte limit and verifies).
         // Ta sama ochrona co w `send` (O50): DM tez moze zostac odrzucony — 401 (nie ma
         // takiego nicka), 716/531 (adresat nie przyjmuje DM-ow).
-        const rejWatch = watchForRejection(conn.client as never, nick, SEND_GRACE_MS)
+        // sendWithAck: nasluch przed wysylka, zwalniany w finally takze gdy say() rzuci.
         const parts = buildSendParts(text)
-        for (const line of parts) {
-          const tags = signMessage(conn.config.nick, nick, line)
-          conn.client.say(nick, line, tags ?? undefined)
-        }
-        const rejection = await rejWatch.settle()
+        const rejection = await sendWithAck(conn.client as never, nick, SEND_GRACE_MS, () => {
+          for (const line of parts) {
+            const tags = signMessage(conn.config.nick, nick, line)
+            conn.client.say(nick, line, tags ?? undefined)
+          }
+        })
         if (rejection) throw new Error(rejectionMessage(rejection, nick))
         return { content: [{ type: 'text', text: `DM sent to ${nick}${parts.length > 1 ? ` (${parts.length} czesci)` : ''} — serwer nie odmowil w ${SEND_GRACE_MS} ms${multipartWarning(parts.length)}` }] }
       }

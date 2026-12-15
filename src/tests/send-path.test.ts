@@ -75,6 +75,17 @@ describe('send path: a server rejection is an error, not "sent" (O50)', () => {
     expect(resultText(r)).toContain('NIE DOSTARCZONO')
   }, 20000)
 
+  test('multi-part send: 404 arriving after part 2 of 3 -> the whole send is an error', async () => {
+    const { ircd, plugin } = await boot()
+    const pending = plugin.call('send', { channel: '#mod', text: 'one\ntwo\nthree' })
+    await ircd.waitFor(/PRIVMSG #mod :?\[2\/3\] /)
+    ircd.send(':fake 404 sender #mod :Cannot send to channel (+m)')
+    const r = await pending
+    expect(wire(ircd, '#mod')).toEqual(['[1/3] one', '[2/3] two', '[3/3] three'])
+    expect(r.result?.isError).toBe(true)
+    expect(resultText(r)).toContain('NIE DOSTARCZONO')
+  }, 20000)
+
   test('negative control: a rejection for ANOTHER target does not fail this send', async () => {
     const { ircd, plugin } = await boot()
     const pending = plugin.call('send', { channel: '#general', text: 'hello' })
