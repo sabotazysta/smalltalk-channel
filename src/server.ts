@@ -159,6 +159,11 @@ function humansFor(host: string): Set<string> {
 // preference to agent lines (no extra notification). Unset = #general,#dev.
 const SHARED_CHANNELS = parseChannelList(process.env.SMALLTALK_HUMAN_SHARED_CHANNELS)
 const HUMAN_HIGH_SHARED = parseFlag(process.env.SMALLTALK_HUMAN_HIGH_SHARED)
+// Outgoing draft/multiline batches are opt-in (default off): plugin <=0.3.0 cannot assemble an
+// inbound batch, so until the fleet is upgraded a batch would reach those receivers as loose,
+// unverified lines. Off = the plain [k/n] path even with the cap acked. The cap is still
+// requested and inbound batches are always assembled (connection-pool.ts, multiline.ts).
+const MULTILINE_SEND = parseFlag(process.env.SMALLTALK_MULTILINE_SEND)
 
 const REGISTRY_URL       = process.env.REGISTRY_URL       ?? 'https://smalltalk.chat/api/registry'
 const REGISTRY_SERVER_ID = process.env.REGISTRY_SERVER_ID  // e.g. "smalltalk-public"
@@ -1460,7 +1465,7 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
 /**
  * Send a `send`/`dm` text, under the rejection watch (O50, send-ack.ts) — a rejected PRIVMSG
  * or batch throws NIE DOSTARCZONO, a dropped connection throws NIEPEWNE.
- * With `batch` + `draft/multiline` acked and more than one part needed: IRCv3 multiline
+ * With SMALLTALK_MULTILINE_SEND on, `batch` + `draft/multiline` acked and more than one part needed: IRCv3 multiline
  * batch(es), signed once per batch on the `BATCH +` line (ergo keeps only that line's client
  * tags — see outgoing.ts), [k/n] only across several batches. Otherwise the plain path: one
  * signed PRIVMSG per part, [k/n] across the whole series (send-parts.ts).
@@ -1469,7 +1474,7 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
 async function sendText(conn: Connection, target: string, text: string): Promise<{ n: number; batched: boolean }> {
   const parts = buildSendParts(text)
   const cap = conn.client.network.cap
-  const limits = cap.isEnabled('batch') && cap.isEnabled('draft/multiline')
+  const limits = MULTILINE_SEND && cap.isEnabled('batch') && cap.isEnabled('draft/multiline')
     ? parseMultilineCap(cap.available.get('draft/multiline'))
     : null
   const batches = limits && parts.length > 1 ? planBatches(text, limits, SIGNED_BODY_MAX_BYTES) : null

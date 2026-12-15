@@ -1,7 +1,7 @@
 // draft/multiline end to end: the real plugin (server.ts over MCP stdio) against the scripted IRC
 // server (fake-ircd.ts). Run: bun test src/tests/multiline-send.test.ts
 //
-// Outgoing: with `batch` + `draft/multiline=max-bytes=…` acked, a long `send`/`dm` goes out as ONE
+// Outgoing: with SMALLTALK_MULTILINE_SEND=1 and `batch` + `draft/multiline=max-bytes=…` acked, a long `send`/`dm` goes out as ONE
 // batch (signed once, on the BATCH + line, over the reassembled text — ergo drops per-line client
 // tags); without the cap, the wire output is the plain path: one signed PRIVMSG per part, [k/n]
 // across the series (send-parts.ts). Both paths go through the rejection watch (send-ack.ts).
@@ -26,11 +26,12 @@ const { privateKey, publicKey } = crypto.generateKeyPairSync('ed25519')
 const keyPath = join(mkdtempSync(join(tmpdir(), 'stc-ml-key-')), 'id.pem')
 writeFileSync(keyPath, privateKey.export({ type: 'pkcs8', format: 'pem' }) as string, { mode: 0o600 })
 
-async function boot(caps?: string) {
+// send = SMALLTALK_MULTILINE_SEND (outgoing batches are opt-in; inbound assembly is always on)
+async function boot(caps?: string, send = true) {
   ircd = new FakeIrcd('chilli')
   if (caps) ircd.capLs = caps
   await ircd.listen()
-  plugin = startPlugin(ircd.port, 'chilli', { HANZA_IDENTITY_KEY_PATH: keyPath })
+  plugin = startPlugin(ircd.port, 'chilli', { HANZA_IDENTITY_KEY_PATH: keyPath, ...(send ? { SMALLTALK_MULTILINE_SEND: '1' } : {}) })
   await ircd.waitFor(/^WHOIS /, 10000)
   await sleep(300)
   return { ircd, plugin }
@@ -49,20 +50,44 @@ function sigOk(tags: Record<string, string>, target: string, body: string) {
 const LONG = 'zażółć gęślą jaźń '.repeat(40).trim()   // 40 * 27 B - 1 = 1079 B
 const TEXT = `Cześć, raport:\n\n${LONG}\nkoniec`
 
+// The plain path: one signed PRIVMSG per part, [k/n] across the series (== send-parts), no BATCH.
+async function expectSplitPath(ircd: FakeIrcd, plugin: Plugin) {
+  const from = ircd.lines.length
+  const r = await plugin.call('send', { channel: '#general', text: TEXT })
+  await settle(ircd)
+  const out = sentAfter(ircd, from)
+  expect(out.length).toBeGreaterThan(0)
+  expect(out.every((m) => m.command === 'PRIVMSG' && m.params[0] === '#general' && m.tags.batch === undefined)).toBe(true)
+  expect(ircd.lines.slice(from).some((l) => /(^| )BATCH /.test(l))).toBe(false)
+  // 5 parts (header, 3 word-boundary chunks of LONG, 'koniec'); the empty line is dropped
+  const expected = buildSendParts(TEXT)
+  expect(expected.length).toBe(5)
+  expect(out.map((m) => m.params[1])).toEqual(expected)
+  expect(expected.every((p, i) => p.startsWith(`[${i + 1}/5] `) && Buffer.byteLength(p, 'utf8') <= 400)).toBe(true)
+  for (const m of out) expect(sigOk(m.tags, '#general', m.params[1])).toBe(true)
+  expect(String(r.result?.content?.[0]?.text)).toContain('(5 czesci)')
+}
+
 describe('outgoing without draft/multiline (fallback = old behaviour)', () => {
-  test('one signed PRIVMSG per part, [k/n] across the series (== send-parts), no BATCH', async () => {
+  test('flag on, cap missing -> split path, [k/n] across the series, no BATCH', async () => {
     const { ircd, plugin } = await boot()
+    await expectSplitPath(ircd, plugin)
+  }, 20000)
+})
+
+describe('SMALLTALK_MULTILINE_SEND (outgoing batches opt-in, default off)', () => {
+  test('flag off + cap acked -> split path, no BATCH on the wire', async () => {
+    const { ircd, plugin } = await boot(ML_CAPS, false)
+    expect(ircd.lines.some((l) => /^CAP REQ .*draft\/multiline/.test(l))).toBe(true)   // still requested
+    await expectSplitPath(ircd, plugin)
+  }, 20000)
+
+  test('flag on + cap acked -> batch', async () => {
+    const { ircd, plugin } = await boot(ML_CAPS, true)
     const from = ircd.lines.length
     await plugin.call('send', { channel: '#general', text: TEXT })
     await settle(ircd)
-    const out = sentAfter(ircd, from)
-    expect(out.every((m) => m.command === 'PRIVMSG' && m.params[0] === '#general')).toBe(true)
-    // 5 parts (header, 3 word-boundary chunks of LONG, 'koniec'); the empty line is dropped
-    const expected = buildSendParts(TEXT)
-    expect(expected.length).toBe(5)
-    expect(out.map((m) => m.params[1])).toEqual(expected)
-    expect(expected.every((p, i) => p.startsWith(`[${i + 1}/5] `) && Buffer.byteLength(p, 'utf8') <= 400)).toBe(true)
-    for (const m of out) expect(sigOk(m.tags, '#general', m.params[1])).toBe(true)
+    expect(ircd.lines.slice(from).some((l) => /(^| )BATCH \+\S+ draft\/multiline #general$/.test(l))).toBe(true)
   }, 20000)
 })
 
@@ -166,8 +191,8 @@ describe('multiline batch under the rejection watch (O50)', () => {
 })
 
 describe('inbound multiline batch', () => {
-  test('a batch from someone else is delivered as ONE notification', async () => {
-    const { ircd, plugin } = await boot(ML_CAPS)
+  test('a batch from someone else is delivered as ONE notification (flag off: receiving is always on)', async () => {
+    const { ircd, plugin } = await boot(ML_CAPS, false)
     ircd.send('@time=2026-12-14T10:00:00.000Z;msgid=m1;account=bob BATCH +b1 draft/multiline #general')
     ircd.send('@batch=b1 :bob!u@h PRIVMSG #general :pierwsza linia chilli')
     ircd.send('@batch=b1 :bob!u@h PRIVMSG #general :druga zażółć ')

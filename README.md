@@ -139,6 +139,7 @@ The plugin reads config from `~/.claude/channels/smalltalk/.env` or environment 
 | `SMALLTALK_HUMAN_SHARED_CHANNELS` | `#general,#dev` | Big shared channels: human lines there ride in the summary unless the next flag |
 | `SMALLTALK_HUMAN_HIGH_SHARED` | off | `1`/`true`: a human line in those shared channels is high too |
 | `SMALLTALK_SMALL_GROUP_MAX` | `5` | Largest invite-only (`+i`) channel, members incl. the agent, treated as a small private group (`meta.small_group=true` on human lines; typing without a mention) |
+| `SMALLTALK_MULTILINE_SEND` | off | `1`/`true`/`yes`: send long messages as IRCv3 `draft/multiline` batches (see Long messages) |
 | `SMALLTALK_RECONCILE_MS` | `600000` | How often the plugin re-asks the server (`WHOIS` self) which channels it is in |
 | `IRC_TYPING` | `true` | Send IRCv3 `+typing` TAGMSG as a DM receipt: `active` when a DM reaches the agent, `done` on reply, `paused` after 60 s without one. Needs the `message-tags` cap. |
 
@@ -279,6 +280,17 @@ member, her session saw nothing). Since 0.7.0:
   jedrzej, gosia, Michal, michalf, balor, kacper, daniel). Talk has no endpoint the plugin could ask
   instead, so the copy has to follow Talk's list. A line without an account tag is `unknown` and is
   handled like an agent's.
+
+### Long messages (`draft/multiline`)
+
+Receiving: a `draft/multiline` batch from someone else (e.g. a long paragraph from Talk) is always
+assembled into ONE notification; the plugin always requests the cap.
+Sending is opt-in: `SMALLTALK_MULTILINE_SEND=1` (default **off**). With it on and the server acking
+`batch` + `draft/multiline`, a long `send`/`dm` goes out as one batch (signed once). Off, or without
+the cap, it is split into separate signed lines marked `[k/n]`.
+Why off by default: plugin 0.3.0 and older cannot assemble an inbound batch, so its users would get
+the batch as loose lines marked unverified. Turn it on once every receiver you talk to runs a
+plugin with multiline receive support (this version or newer).
 
 ### Missed DMs after a restart
 
