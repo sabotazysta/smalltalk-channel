@@ -19,6 +19,7 @@ export class FakeIrcd {
   lines: string[] = []           // every line received from the client
   chans = new Map<string, Chan>() // lowercased name -> state; the client is a member iff its nick is in members
   echoJoin = true                 // false: the client's JOIN is applied but never echoed (no JOIN line at all)
+  capLs = 'sasl server-time message-tags batch account-tag'  // advertised in CAP LS
   private buf = ''
 
   constructor(public forcedNick: string) {
@@ -73,7 +74,7 @@ export class FakeIrcd {
     const arg = (rest[0] ?? '').replace(/^:/, '')
     switch (cmd.toUpperCase()) {
       case 'CAP':
-        if (rest[0] === 'LS') this.send(':fake CAP * LS :sasl server-time message-tags batch account-tag')
+        if (rest[0] === 'LS') this.send(`:fake CAP * LS :${this.capLs}`)
         else if (rest[0] === 'REQ') this.send(`:fake CAP * ACK ${rest.slice(1).join(' ')}`)
         else if (rest[0] === 'END') {
           this.send(`:fake 001 ${me} :Welcome ${me}`)
