@@ -1,6 +1,6 @@
 // Unit tests for ../outgoing (draft/multiline send planning). Run: bun test src/tests/outgoing.test.ts
 import { test, expect, describe } from 'bun:test'
-import { parseMultilineCap, splitConcat, planBatches, joinPieces, batchBytes, type Piece } from '../outgoing'
+import { type MultilineLimits, parseMultilineCap, splitConcat, planBatches, joinPieces, batchBytes, type Piece } from '../outgoing'
 import { chunkLine } from '../send-parts'
 
 const ERGO = { maxBytes: 4096, maxLines: 100 }
@@ -160,5 +160,34 @@ describe('chunkLine (send-parts.ts, shared plain-path splitter)', () => {
     const c = chunkLine('zażółć '.repeat(100).trim(), 400)
     for (const x of c) expect(B(x)).toBeLessThanOrEqual(400)
     expect(c.join(' ')).toBe('zażółć '.repeat(100).trim())
+  })
+})
+
+describe('planBatches tiny server limits', () => {
+  const text = ('slowo '.repeat(80) + '\n').repeat(6) + 'zażółć gęślą jaźń 😀'.repeat(10)
+  const cases: MultilineLimits[] = [
+    { maxBytes: 100, maxLines: 100 },
+    { maxBytes: 12, maxLines: 100 },
+    { maxBytes: 4096, maxLines: 1 },
+    { maxBytes: 4096, maxLines: 2 },
+    { maxBytes: 100, maxLines: 1 },
+  ]
+  for (const limits of cases) {
+    test(`maxBytes=${limits.maxBytes} maxLines=${limits.maxLines}: batches fit or planner falls back`, () => {
+      const b = planBatches(text, limits, 400)
+      if (b === null) return
+      for (const batch of b) {
+        expect(batchBytes(batch)).toBeLessThanOrEqual(limits.maxBytes)
+        expect(batch.length).toBeLessThanOrEqual(limits.maxLines)
+      }
+    })
+  }
+  test('maxBytes=12 and maxLines=1 fall back (null)', () => {
+    expect(planBatches(text, { maxBytes: 12, maxLines: 100 }, 400)).toBeNull()
+    expect(planBatches(text, { maxBytes: 4096, maxLines: 1 }, 400)).toBeNull()
+  })
+  test('maxBytes=100 still batches, within limits', () => {
+    const b = planBatches(text, { maxBytes: 100, maxLines: 100 }, 400)
+    expect(b).not.toBeNull()
   })
 })
