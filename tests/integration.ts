@@ -257,20 +257,31 @@ async function testFetchHistory() {
 }
 
 async function testDm() {
-  console.log('\n[7] DM — direct message between agents')
+  console.log('\n[7] DM — delivered vs rejected (send-ack)')
+  // Every runMcp spawns a fresh client that quits afterwards, and CI accounts are NOT
+  // always-on (ircd.ci.yaml: always-on opt-in), so a DM to another test nick here would
+  // hit an OFFLINE user: Ergo answers 401 and stores nothing — the plugin must report that.
+  // Success path: DM to our own (connected) nick. Rejection path: a nick nobody holds.
   const responses = await runMcp('forge', [
     { jsonrpc: '2.0', id: 1, method: 'initialize', params: {
       protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'test', version: '1.0' },
     }},
     { jsonrpc: '2.0', id: 2, method: 'tools/call', params: {
       name: 'dm',
-      arguments: { nick: 'bandit', text: 'test DM from forge' },
+      arguments: { nick: 'forge', text: 'test DM from forge' },
+    }},
+    { jsonrpc: '2.0', id: 3, method: 'tools/call', params: {
+      name: 'dm',
+      arguments: { nick: 'nobody-online-xyz', text: 'test DM to nobody' },
     }},
   ])
 
   const res = getResult(responses, 2) as any
-  ok('DM sent ok', String(res?.result?.content?.[0]?.text).startsWith('DM sent to bandit'))
+  ok('DM sent ok', String(res?.result?.content?.[0]?.text).startsWith('DM sent to forge'))
   ok('no error', !res?.result?.isError)
+  const rej = getResult(responses, 3) as any
+  const rejText = String(rej?.result?.content?.[0]?.text ?? rej?.error?.message ?? '')
+  ok('DM to offline nick reported as rejected (401)', (rej?.result?.isError === true || rej?.error != null) && rejText.includes('401'), rejText)
 }
 
 async function testUnknownTool() {
