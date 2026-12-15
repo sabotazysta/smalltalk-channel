@@ -67,6 +67,11 @@ export function chunkLine(line: string, maxBytes: number): string[] {
   return chunks
 }
 
+/** Logical lines of a `send`/`dm` text: split on CR/LF, empty lines dropped (plain and multiline path). */
+export function splitLines(text: string): string[] {
+  return text.split(/\r\n|\n|\r/).filter(l => l.length > 0)
+}
+
 /**
  * Buduje WSZYSTKIE czesci jednej wysylki (calego `text`, po wszystkich liniach)
  * i numeruje je [k/n] przez cala serie — a nie osobno w obrebie kazdej linii.
@@ -87,7 +92,7 @@ export function chunkLine(line: string, maxBytes: number): string[] {
  * sie zgubic „w polowie serii".
  */
 export function buildSendParts(text: string): string[] {
-  const lines = text.split(/\r\n|\n|\r/).filter(l => l.length > 0)
+  const lines = splitLines(text)
   const split = (reserve: number) =>
     lines.flatMap(l => chunkLine(l, SIGNED_BODY_MAX_BYTES - reserve))
   const bare = split(0)

@@ -159,6 +159,11 @@ function humansFor(host: string): Set<string> {
 // preference to agent lines (no extra notification). Unset = #general,#dev.
 const SHARED_CHANNELS = parseChannelList(process.env.SMALLTALK_HUMAN_SHARED_CHANNELS)
 const HUMAN_HIGH_SHARED = parseFlag(process.env.SMALLTALK_HUMAN_HIGH_SHARED)
+// Outgoing draft/multiline batches are opt-in (default off): plugin <=0.3.0 cannot assemble an
+// inbound batch, so until the fleet is upgraded a batch would reach those receivers as loose,
+// unverified lines. Off = the plain [k/n] path even with the cap acked. The cap is still
+// requested and inbound batches are always assembled (connection-pool.ts, multiline.ts).
+const MULTILINE_SEND = parseFlag(process.env.SMALLTALK_MULTILINE_SEND)
 
 const REGISTRY_URL       = process.env.REGISTRY_URL       ?? 'https://smalltalk.chat/api/registry'
 const REGISTRY_SERVER_ID = process.env.REGISTRY_SERVER_ID  // e.g. "smalltalk-public"
@@ -215,7 +220,7 @@ type PendingNames = {
 
 import { getEventTs, formatHistoryMessage, type HistoryMessage } from './format'
 import { NESTED_MULTILINE_TAG, appendMultilinePiece } from './multiline'
-import { buildSendParts } from './send-parts'
+import { buildSendParts, SIGNED_BODY_MAX_BYTES } from './send-parts'
 import { sendWithAck, rejectionMessage } from './send-ack'
 // Okno oczekiwania na numeryk odmowy po PRIVMSG (O50). IRC nie ma pozytywnego ACK:
 // serwer milczy przy sukcesie, odpowiada numerykiem przy odrzuceniu. 400 ms wystarcza
@@ -231,6 +236,9 @@ function multipartWarning(n: number): string {
       + ' albo wcale (O51). Przy czyms waznym popros o potwierdzenie CYTATEM Z KONCOWKI.'
     : ''
 }
+import { joinPieces, parseMultilineCap, planBatches } from './outgoing'
+import { randomBytes } from 'node:crypto'
+import IRC from 'irc-framework'
 type PendingHistory = {
   batchId: string | null
   lastMultilineId?: string
@@ -1454,6 +1462,58 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
   ],
 }))
 
+/**
+ * Send a `send`/`dm` text, under the rejection watch (O50, send-ack.ts) — a rejected PRIVMSG
+ * or batch throws NIE DOSTARCZONO, a dropped connection throws NIEPEWNE.
+ * With SMALLTALK_MULTILINE_SEND on, `batch` + `draft/multiline` acked and more than one part needed: IRCv3 multiline
+ * batch(es), signed once per batch on the `BATCH +` line (ergo keeps only that line's client
+ * tags — see outgoing.ts), [k/n] only across several batches. Otherwise the plain path: one
+ * signed PRIVMSG per part, [k/n] across the whole series (send-parts.ts).
+ * Returns how many separate messages the recipient gets, and whether they were batches.
+ */
+async function sendText(conn: Connection, target: string, text: string): Promise<{ n: number; batched: boolean }> {
+  const parts = buildSendParts(text)
+  const cap = conn.client.network.cap
+  const limits = MULTILINE_SEND && cap.isEnabled('batch') && cap.isEnabled('draft/multiline')
+    ? parseMultilineCap(cap.available.get('draft/multiline'))
+    : null
+  const batches = limits && parts.length > 1 ? planBatches(text, limits, SIGNED_BODY_MAX_BYTES) : null
+  // sendWithAck: nasluch odmowy startuje PRZED wysylka (Ergo odpowiada w jednostkach ms)
+  // i jest zwalniany w finally takze gdy say()/raw() rzuci.
+  const rejection = await sendWithAck(conn.client as never, target, SEND_GRACE_MS, () => {
+    if (!batches) {
+      for (const line of parts) {
+        const tags = signMessage(conn.config.nick, target, line)
+        conn.client.say(target, line, tags ?? undefined)
+      }
+      return
+    }
+    for (const batch of batches) {
+      const ref = randomBytes(6).toString('hex')
+      const start = new IRC.Message('BATCH', '+' + ref, 'draft/multiline', target)
+      Object.assign(start.tags, signMessage(conn.config.nick, target, joinPieces(batch)) ?? {})
+      conn.client.raw(start)
+      for (const p of batch) {
+        const m = new IRC.Message('PRIVMSG', target, p.text)
+        m.tags.batch = ref
+        if (p.concat) m.tags['draft/multiline-concat'] = ''
+        conn.client.raw(m)
+      }
+      conn.client.raw('BATCH', '-' + ref)
+    }
+  })
+  if (rejection) throw new Error(rejectionMessage(rejection, target))
+  return batches ? { n: batches.length, batched: true } : { n: parts.length, batched: false }
+}
+
+/** Tool-result tail: part count + what we know (no rejection seen) — never "delivered". */
+function sentSuffix({ n, batched }: { n: number; batched: boolean }): string {
+  const count = batched
+    ? ` (draft/multiline: ${n} ${n > 1 ? 'wiadomosci' : 'wiadomosc'})`
+    : n > 1 ? ` (${n} czesci)` : ''
+  return `${count} — serwer nie odmowil w ${SEND_GRACE_MS} ms${multipartWarning(n)}`
+}
+
 mcp.setRequestHandler(CallToolRequestSchema, async req => {
   const args = (req.params.arguments ?? {}) as Record<string, unknown>
 
@@ -1471,21 +1531,12 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
         // line limit after the server prepends the sender prefix — otherwise the
         // IRCd truncates the body and the signature (over the full body) fails to
         // verify on the recipient side.
-        // Every part numbered [k/n] across the whole series (O40/O51, see send-parts.ts).
-        // Nasluch odmowy startuje PRZED wysylka — Ergo odpowiada 404 w jednostkach ms,
-        // wiec podlaczenie sie po `say()` gubi czesc odmow (O50).
-        // sendWithAck: nasluch przed wysylka, zwalniany w finally takze gdy say() rzuci.
-        const parts = buildSendParts(text)
-        const rejection = await sendWithAck(conn.client as never, channel, SEND_GRACE_MS, () => {
-          for (const line of parts) {
-            const tags = signMessage(conn.config.nick, channel, line)
-            conn.client.say(channel, line, tags ?? undefined)
-          }
-        })
-        if (rejection) throw new Error(rejectionMessage(rejection, channel))
+        // Every part numbered [k/n] across the whole series (O40/O51, see send-parts.ts);
+        // with draft/multiline: one batch (or [k/n] batches). Rejection check (O50) in sendText.
+        const n = await sendText(conn, channel, text)
         // „brak odmowy" NIE jest dowodem dostarczenia — IRC nie daje pozytywnego ACK.
         // Liczba czesci wraca do wolajacego, zeby dalo sie ja porownac z odebranym (O40).
-        return { content: [{ type: 'text', text: `sent to ${channel}${parts.length > 1 ? ` (${parts.length} czesci)` : ''} — serwer nie odmowil w ${SEND_GRACE_MS} ms${multipartWarning(parts.length)}` }] }
+        return { content: [{ type: 'text', text: `sent to ${channel}${sentSuffix(n)}` }] }
       }
 
       case 'dm': {
@@ -1498,16 +1549,8 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
         // so the relayed line stays under the IRC 512-byte limit and verifies).
         // Ta sama ochrona co w `send` (O50): DM tez moze zostac odrzucony — 401 (nie ma
         // takiego nicka), 716/531 (adresat nie przyjmuje DM-ow).
-        // sendWithAck: nasluch przed wysylka, zwalniany w finally takze gdy say() rzuci.
-        const parts = buildSendParts(text)
-        const rejection = await sendWithAck(conn.client as never, nick, SEND_GRACE_MS, () => {
-          for (const line of parts) {
-            const tags = signMessage(conn.config.nick, nick, line)
-            conn.client.say(nick, line, tags ?? undefined)
-          }
-        })
-        if (rejection) throw new Error(rejectionMessage(rejection, nick))
-        return { content: [{ type: 'text', text: `DM sent to ${nick}${parts.length > 1 ? ` (${parts.length} czesci)` : ''} — serwer nie odmowil w ${SEND_GRACE_MS} ms${multipartWarning(parts.length)}` }] }
+        const n = await sendText(conn, nick, text)
+        return { content: [{ type: 'text', text: `DM sent to ${nick}${sentSuffix(n)}` }] }
       }
 
       case 'who': {

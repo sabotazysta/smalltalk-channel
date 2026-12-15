@@ -24,9 +24,10 @@ export const DISCONNECTED = 'DISCONNECTED'
 // 531/716 — polityki DM (Ergo: "user does not accept DMs")
 // 407 ERR_TOOMANYTARGETS     — za duzo celow / duplikaty
 // 489 ERR_SECUREONLYCHAN     — kanal tylko dla polaczen TLS
-// FAIL PRIVMSG|NOTICE ...    — IRCv3 standard replies (Ergo: np. multiline, INVALID_TARGET)
+// FAIL PRIVMSG|NOTICE ...    — IRCv3 standard replies (Ergo: np. INVALID_TARGET)
+// FAIL BATCH ...             — odrzucony draft/multiline batch (Ergo: MULTILINE_INVALID, MULTILINE_MAX_*)
 const REJECTION_NUMERICS = new Set(['401', '403', '404', '407', '477', '482', '489', '531', '716'])
-const FAIL_COMMANDS = new Set(['PRIVMSG', 'NOTICE'])
+const FAIL_COMMANDS = new Set(['PRIVMSG', 'NOTICE', 'BATCH'])
 
 /** Parsuje surowa linie serwera. Zwraca Rejection tylko dla numerykow odmowy. */
 export function parseRejection(line: string): Rejection | null {

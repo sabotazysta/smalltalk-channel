@@ -84,6 +84,9 @@ describe('dodatkowe odmowy: FAIL (IRCv3), 489, 407', () => {
     expect(parseRejection(':s FAIL PRIVMSG INVALID_TARGET #x :No such target')?.numeric).toBe('FAIL PRIVMSG INVALID_TARGET')
   })
   test('FAIL NOTICE to odmowa', () => { expect(parseRejection(':s FAIL NOTICE CANNOT_SEND :nope')).not.toBeNull() })
+  test('FAIL BATCH (odrzucony draft/multiline) to odmowa', () => {
+    expect(parseRejection(':s FAIL BATCH MULTILINE_INVALID :bad batch')?.numeric).toBe('FAIL BATCH MULTILINE_INVALID')
+  })
   test('FAIL dla INNEJ komendy (np. CHATHISTORY) nie jest odmowa wysylki', () => {
     expect(parseRejection(':s FAIL CHATHISTORY INVALID_PARAMS :bad')).toBeNull()
   })

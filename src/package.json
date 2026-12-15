@@ -17,7 +17,8 @@
     "dm-replay.ts",
     "typing.ts",
     "format.ts",
-    "multiline.ts"
+    "multiline.ts",
+    "outgoing.ts"
   ],
   "keywords": [
     "claude",

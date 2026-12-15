@@ -1,0 +1,130 @@
+/**
+ * Outgoing message planning: plain PRIVMSG lines, or IRCv3 `draft/multiline` batches.
+ *
+ * WHY: a long `send`/`dm` used to go out as several separate PRIVMSGs. Hanza Talk renders a
+ * `draft/multiline` batch as ONE message, and ergo advertises `draft/multiline=max-bytes=4096,
+ * max-lines=100`. With the cap acked we send each original line as one PRIVMSG inside a batch;
+ * a line over the per-line budget is split into pieces carrying `draft/multiline-concat`, so the
+ * receiver glues them back with no separator (https://ircv3.net/specs/extensions/multiline).
+ *
+ * Limits are ergo's own accounting (irc/handlers.go, absorbBatchedMessage): bytes = sum of the
+ * pieces' UTF-8 bytes + 1 for every non-concat piece after the first (the newline); lines = number
+ * of pieces (concat ones included). A text over one batch goes out as several consecutive batches,
+ * and ONLY then each batch starts with a `[k/n] ` marker — a lost batch must stay visible.
+ *
+ * Signatures: ergo relays the client-only tags of the `BATCH +` line and DROPS per-line client tags,
+ * so a batch is signed once, over its reassembled text, and the tags ride on the `BATCH +` line.
+ * The receiving plugin (multiline.ts) copies those tags onto the lines and verifies the joined text.
+ *
+ * Pure: no sockets, so it is unit-tested directly (server.ts cannot be imported from a test).
+ */
+
+export type MultilineLimits = { maxBytes: number; maxLines: number }
+export type Piece = { text: string; concat: boolean }
+
+/** Parse the `draft/multiline` CAP value. max-bytes is mandatory per spec; max-lines optional. */
+export function parseMultilineCap(value: string | undefined): MultilineLimits | null {
+  if (value === undefined) return null
+  let maxBytes = NaN
+  let maxLines = Infinity
+  for (const kv of value.split(',')) {
+    const [k, v] = kv.split('=')
+    if (k === 'max-bytes') maxBytes = Number(v)
+    else if (k === 'max-lines') maxLines = Number(v)
+  }
+  if (!Number.isInteger(maxBytes) || maxBytes <= 0) return null
+  if (maxLines !== Infinity && (!Number.isInteger(maxLines) || maxLines <= 0)) return null
+  return { maxBytes, maxLines }
+}
+
+import { splitLines } from './send-parts'
+
+const bytes = (s: string) => Buffer.byteLength(s, 'utf8')
+
+/**
+ * Split a line into pieces whose plain concatenation is EXACTLY the line (for multiline-concat):
+ * breaks after the last space that fits (the space stays at the end of the piece), else hard
+ * at a code point boundary. Every piece is non-empty and <= maxBytes.
+ */
+export function splitConcat(line: string, maxBytes: number): string[] {
+  const out: string[] = []
+  let rest = line
+  while (bytes(rest) > maxBytes) {
+    let cut = 0      // UTF-16 index: longest prefix that fits
+    let used = 0
+    let lastSpace = -1
+    for (const ch of rest) {
+      const b = bytes(ch)
+      if (used + b > maxBytes) break
+      used += b
+      cut += ch.length
+      if (ch === ' ') lastSpace = cut
+    }
+    const at = lastSpace > 0 ? lastSpace : cut
+    out.push(rest.slice(0, at))
+    rest = rest.slice(at)
+  }
+  if (rest) out.push(rest)
+  return out
+}
+
+/** The text a receiver reassembles from pieces (newline unless concat). */
+export function joinPieces(pieces: Piece[]): string {
+  return pieces.map((p, i) => (i === 0 || p.concat ? p.text : '\n' + p.text)).join('')
+}
+
+/** ergo's byte accounting for one batch. */
+export function batchBytes(pieces: Piece[]): number {
+  return pieces.reduce((n, p, i) => n + bytes(p.text) + (i > 0 && !p.concat ? 1 : 0), 0)
+}
+
+function pack(pieces: Piece[], maxBytes: number, maxLines: number): Piece[][] {
+  const batches: Piece[][] = []
+  let cur: Piece[] = []
+  let used = 0
+  for (const p of pieces) {
+    const cost = bytes(p.text) + (cur.length > 0 && !p.concat ? 1 : 0)
+    if (cur.length > 0 && (used + cost > maxBytes || cur.length + 1 > maxLines)) {
+      batches.push(cur)
+      cur = []
+      used = 0
+    }
+    const first = cur.length === 0
+    cur.push(first ? { text: p.text, concat: false } : p)   // a batch never starts with concat
+    used += bytes(p.text) + (!first && !p.concat ? 1 : 0)
+  }
+  if (cur.length) batches.push(cur)
+  return batches
+}
+
+/** Prefix "[k/n] " to a batch's first piece, re-splitting that piece if it no longer fits a line. */
+function withMarker(batch: Piece[], marker: string, lineBytes: number): Piece[] {
+  const text = batch[0].text
+  const head = splitConcat(text, lineBytes - bytes(marker))[0]
+  const tail = text.length > head.length ? splitConcat(text.slice(head.length), lineBytes) : []
+  return [{ text: marker + head, concat: false }, ...tail.map((t) => ({ text: t, concat: true })), ...batch.slice(1)]
+}
+
+/**
+ * Plan a text as multiline batches. Lines are split by splitLines (send-parts.ts, shared with
+ * the plain path). Each batch fits `limits` (bytes and lines) including its [k/n] marker.
+ */
+export function planBatches(text: string, limits: MultilineLimits, lineBytes: number): Piece[][] {
+  const pieces: Piece[] = []
+  for (const line of splitLines(text)) {
+    splitConcat(line, lineBytes).forEach((t, i) => pieces.push({ text: t, concat: i > 0 }))
+  }
+  const single = pack(pieces, limits.maxBytes, limits.maxLines)
+  if (single.length <= 1) return single
+
+  // Several batches: reserve room for the marker (its bytes, plus one line in case prefixing it
+  // pushes the first piece over the per-line budget). Repack until the reserve covers "[n/n] ".
+  let reserve = `[${single.length}/${single.length}] `.length
+  for (;;) {
+    const batches = pack(pieces, limits.maxBytes - reserve, limits.maxLines - 1)
+    const n = batches.length
+    const need = bytes(`[${n}/${n}] `)
+    if (need <= reserve) return batches.map((b, i) => withMarker(b, `[${i + 1}/${n}] `, lineBytes))
+    reserve = need
+  }
+}
