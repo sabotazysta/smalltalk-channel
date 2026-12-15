@@ -108,23 +108,42 @@ function withMarker(batch: Piece[], marker: string, lineBytes: number): Piece[] 
 /**
  * Plan a text as multiline batches. Lines are split by splitLines (send-parts.ts, shared with
  * the plain path). Each batch fits `limits` (bytes and lines) including its [k/n] marker.
+ * Piece size is clamped to the server's max-bytes. Returns null when the limits are too small to
+ * plan safely (caller falls back to the plain PRIVMSG path) — never a batch over the limits.
  */
-export function planBatches(text: string, limits: MultilineLimits, lineBytes: number): Piece[][] {
-  const pieces: Piece[] = []
-  for (const line of splitLines(text)) {
-    splitConcat(line, lineBytes).forEach((t, i) => pieces.push({ text: t, concat: i > 0 }))
+const MIN_PIECE_BYTES = 8   // room for any code point (4 B) plus something useful
+
+export function planBatches(text: string, limits: MultilineLimits, lineBytes: number): Piece[][] | null {
+  if (limits.maxBytes < MIN_PIECE_BYTES) return null
+  lineBytes = Math.min(lineBytes, limits.maxBytes)
+  const lines = splitLines(text)
+  const piecesOf = (budget: number) => {
+    const out: Piece[] = []
+    for (const line of lines) splitConcat(line, budget).forEach((t, i) => out.push({ text: t, concat: i > 0 }))
+    return out
   }
-  const single = pack(pieces, limits.maxBytes, limits.maxLines)
-  if (single.length <= 1) return single
+  const single = pack(piecesOf(lineBytes), limits.maxBytes, limits.maxLines)
+  if (single.length <= 1) return fits(single, limits) ? single : null
 
   // Several batches: reserve room for the marker (its bytes, plus one line in case prefixing it
   // pushes the first piece over the per-line budget). Repack until the reserve covers "[n/n] ".
   let reserve = `[${single.length}/${single.length}] `.length
-  for (;;) {
-    const batches = pack(pieces, limits.maxBytes - reserve, limits.maxLines - 1)
+  for (let i = 0; i < 20; i++) {
+    if (limits.maxLines < 2 || limits.maxBytes - reserve < MIN_PIECE_BYTES || lineBytes - reserve < MIN_PIECE_BYTES) return null
+    // pieces <= maxBytes - reserve, so a marker-prefixed first piece still fits the batch
+    const pieceBudget = Math.min(lineBytes, limits.maxBytes - reserve)
+    const batches = pack(piecesOf(pieceBudget), limits.maxBytes - reserve, limits.maxLines - 1)
     const n = batches.length
     const need = bytes(`[${n}/${n}] `)
-    if (need <= reserve) return batches.map((b, i) => withMarker(b, `[${i + 1}/${n}] `, lineBytes))
+    if (need <= reserve) {
+      const out = batches.map((b, i) => withMarker(b, `[${i + 1}/${n}] `, pieceBudget < lineBytes ? pieceBudget + bytes(`[${i + 1}/${n}] `) : lineBytes))
+      return fits(out, limits) ? out : null
+    }
     reserve = need
   }
+  return null
+}
+
+function fits(batches: Piece[][], limits: MultilineLimits): boolean {
+  return batches.every((b) => batchBytes(b) <= limits.maxBytes && b.length <= limits.maxLines)
 }
