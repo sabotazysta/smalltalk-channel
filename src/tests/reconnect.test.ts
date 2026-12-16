@@ -167,3 +167,58 @@ describe('offline-for survives reconnect retries', () => {
     await pool.disconnect('irc.test')
   })
 })
+
+describe('reconnect watchdog (reconnecting without registered/close)', () => {
+  const RECON = { attempt: 1, max_retries: 999, wait: 3000 }
+  const mk = () => { const p = new ConnectionPool(); p.retryBaseMs = 20; p.reconnectWatchdogMs = 40; return p }
+
+  test('reconnecting then silence -> watchdog forces a retry that can register', async () => {
+    const pool = mk()
+    await pool.connect(CONFIG)
+    stub.instances[0].emit('registered')
+    stub.instances[0].emit('socket close')
+    stub.instances[0].emit('reconnecting', RECON)
+    await sleep(30)
+    expect(stub.connectCalls).toBe(1)
+    await sleep(80)
+    expect(stub.connectCalls).toBe(2)
+    stub.instances[1].emit('registered')
+    expect(pool.getAll().length).toBe(1)
+    await sleep(100)
+    expect(stub.connectCalls).toBe(2)
+  })
+
+  test('registered in time -> no extra retry', async () => {
+    const pool = mk()
+    await pool.connect(CONFIG)
+    stub.instances[0].emit('registered')
+    stub.instances[0].emit('reconnecting', RECON)
+    await sleep(20)
+    stub.instances[0].emit('registered')
+    await sleep(120)
+    expect(stub.connectCalls).toBe(1)
+  })
+
+  test('disconnect() while armed -> no retry, no leak', async () => {
+    const pool = mk()
+    await pool.connect(CONFIG)
+    stub.instances[0].emit('registered')
+    stub.instances[0].emit('reconnecting', RECON)
+    await pool.disconnect('irc.test')
+    expect((pool as any).reconnectWatchdogs.size).toBe(0)
+    await sleep(150)
+    expect(stub.connectCalls).toBe(1)
+    expect(pool.getPendingRetries().length).toBe(0)
+  })
+
+  test('close after reconnecting -> exactly one retry', async () => {
+    const pool = mk()
+    await pool.connect(CONFIG)
+    stub.instances[0].emit('registered')
+    stub.instances[0].emit('reconnecting', RECON)
+    stub.instances[0].emit('close')
+    expect((pool as any).reconnectWatchdogs.size).toBe(0)
+    await sleep(200)
+    expect(stub.connectCalls).toBe(2)
+  })
+})
