@@ -444,6 +444,10 @@ export class ConnectionPool {
     await new Promise(r => setTimeout(r, 500))
 
     conn.client.removeAllListeners()
+    // A close/socket close emitted during the QUIT wait above re-stamps the
+    // offline history via markDown(); nothing would clear it, since no retry
+    // or `registered` follows an intentional disconnect. Forget it again.
+    this.forgetHistory(key)
     try {
       ;(conn.client as any).end?.()
     } catch {}
