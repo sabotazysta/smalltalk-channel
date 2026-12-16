@@ -99,11 +99,13 @@ export function describeLinkAge(
   status: 'connecting' | 'connected' | 'disconnected',
   connectedAt: Date | null,
   disconnectedAt: Date | null,
-  now: Date = new Date()
+  now: Date = new Date(),
+  wasConnected = true
 ): string {
   if (status === 'connected' && connectedAt) {
     return `uptime: ${formatDuration(now.getTime() - connectedAt.getTime())}`
   }
+  if (!wasConnected) return `never connected`
   if (disconnectedAt) {
     return `offline for: ${formatDuration(now.getTime() - disconnectedAt.getTime())}`
   }

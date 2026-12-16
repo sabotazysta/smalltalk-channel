@@ -38,6 +38,9 @@ export interface Connection {
   // #g5kcdy): `status` used to derive "uptime" from connectedAt even while
   // disconnected, so a dead link reported a growing uptime. Two states, two stamps.
   disconnectedAt: Date | null
+  // True once this link (this host:port, across reconnect retries) has ever
+  // registered. Lets `status` tell "never connected" from "was up, now down".
+  wasConnected: boolean
 }
 
 // Strip protocol prefixes to get a bare host for use as map key.
@@ -79,6 +82,12 @@ export class ConnectionPool {
   private retryAttempts = new Map<string, number>()
   public retryBaseMs = RECONNECT_BASE_MS
   // Pending backoff timers per key (cleared by disconnect()).
+  // Per-key link history, kept in the pool because every retry builds a FRESH
+  // Connection (close handler deletes the old one) and would otherwise lose it.
+  private lastDownAt = new Map<string, Date>()
+  private everConnected = new Set<string>()
+  // Configs of links waiting on a retry timer (not in `connections` meanwhile).
+  private retryConfigs = new Map<string, ConnectionConfig>()
   private retryTimers = new Map<string, ReturnType<typeof setTimeout>>()
   // Counter resets only after a connection stayed registered this long (a ban that
   // kills us seconds after registering must keep backing off).
@@ -137,7 +146,8 @@ export class ConnectionPool {
       channels: new Set<string>(),
       status: 'connecting',
       connectedAt: null,
-      disconnectedAt: null,
+      disconnectedAt: this.lastDownAt.get(key) ?? null,
+      wasConnected: this.everConnected.has(key),
     }
 
     this.connections.set(key, conn)
@@ -167,6 +177,9 @@ export class ConnectionPool {
         if (this.connections.get(key) === conn) this.retryAttempts.delete(key)
       }, this.stableMs))
       conn.disconnectedAt = null
+      conn.wasConnected = true
+      this.lastDownAt.delete(key)
+      this.everConnected.add(key)
       // Bug #3: set primaryHost only after successful registration, not before connect()
       if (this.primaryHost === null) {
         this.primaryHost = key  // key is now host:port
@@ -253,7 +266,7 @@ export class ConnectionPool {
 
     client.on('close', (maybeErr?: Error | false) => {
       conn.status = 'disconnected'
-      if (conn.disconnectedAt === null) conn.disconnectedAt = new Date()
+      this.markDown(key, conn)
       conn.channels.clear()
       clearTimeout(this.stableTimers.get(key))
       this.stableTimers.delete(key)
@@ -285,8 +298,10 @@ export class ConnectionPool {
         this.connections.delete(key)
         const attempt = this.retryAttempts.get(key) ?? 0
         this.retryAttempts.set(key, attempt + 1)
+        this.retryConfigs.set(key, config)
         this.retryTimers.set(key, setTimeout(() => {
           this.retryTimers.delete(key)
+          this.retryConfigs.delete(key)
           this.connect(config).catch(() => {})
         }, reconnectDelayMs(attempt, this.retryBaseMs)))
       }
@@ -295,9 +310,10 @@ export class ConnectionPool {
     client.on('socket close', () => {
       multiline.reset()
       conn.status = 'disconnected'
-      // First drop wins: a flap emits socket close AND close, and the honest
-      // answer to "offline for how long" is since the FIRST of them.
-      if (conn.disconnectedAt === null) conn.disconnectedAt = new Date()
+      // The offline stamp is set on the first drop only (this conn's stamp is
+      // seeded from the pool, so a flap's second event or a failed retry never
+      // restarts it); it is cleared only by `registered`.
+      this.markDown(key, conn)
       conn.channels.clear()
       this.onSocketClose?.(conn)
     })
@@ -369,6 +385,27 @@ export class ConnectionPool {
     })
   }
 
+  private markDown(key: string, conn: Connection): void {
+    if (conn.disconnectedAt === null) conn.disconnectedAt = new Date()
+    if (!this.lastDownAt.has(key)) this.lastDownAt.set(key, conn.disconnectedAt)
+  }
+
+  // Intentional disconnect: the link is gone on purpose, drop its history.
+  private forgetHistory(key: string): void {
+    this.lastDownAt.delete(key)
+    this.everConnected.delete(key)
+    this.retryConfigs.delete(key)
+  }
+
+  /** Links currently waiting on a backoff retry timer (absent from getAll()). */
+  getPendingRetries(): { config: ConnectionConfig; disconnectedAt: Date | null; wasConnected: boolean }[] {
+    return Array.from(this.retryConfigs, ([key, config]) => ({
+      config,
+      disconnectedAt: this.lastDownAt.get(key) ?? null,
+      wasConnected: this.everConnected.has(key),
+    }))
+  }
+
   async disconnect(host: string): Promise<void> {
     const key = resolveKey(this.connections, host)
     if (!key) {
@@ -378,6 +415,7 @@ export class ConnectionPool {
         clearTimeout(this.retryTimers.get(pending))
         this.retryTimers.delete(pending)
         this.retryAttempts.delete(pending)
+        this.forgetHistory(pending)
         return
       }
       throw new Error(`no connection to ${host}`)
@@ -387,6 +425,7 @@ export class ConnectionPool {
     clearTimeout(this.stableTimers.get(key))
     this.stableTimers.delete(key)
     this.retryAttempts.delete(key)
+    this.forgetHistory(key)
     const conn = this.connections.get(key)!
     if (!conn) {
       throw new Error(`no connection to ${host}`)
