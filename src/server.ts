@@ -218,7 +218,7 @@ type PendingNames = {
   timer: ReturnType<typeof setTimeout>
 }
 
-import { getEventTs, formatHistoryMessage, type HistoryMessage } from './format'
+import { getEventTs, formatHistoryMessage, describeLinkAge, type HistoryMessage } from './format'
 import { NESTED_MULTILINE_TAG, appendMultilinePiece } from './multiline'
 import { buildSendParts, SIGNED_BODY_MAX_BYTES } from './send-parts'
 import { sendWithAck, rejectionMessage } from './send-ack'
@@ -1728,6 +1728,13 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
 
       case 'status': {
         const all = pool.getAll()
+        const pending = pool.getPendingRetries()
+        const now = new Date()
+        const pendingLines = pending.map((p) =>
+          `  ${p.config.host}:${p.config.port} as ${p.config.nick} — reconnecting (${describeLinkAge('disconnected', null, p.disconnectedAt, now, p.wasConnected)})`)
+        if (all.length === 0 && pending.length > 0) {
+          return { content: [{ type: 'text', text: pendingLines.join('\n') }] }
+        }
         if (all.length === 0) {
           return { content: [{ type: 'text', text: 'not connected to any IRC servers' }] }
         }
@@ -1737,23 +1744,18 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
 
         for (const conn of all) {
           const st = getState(conn.config.host, conn.config.port)
-          const uptimeMs = conn.connectedAt ? Date.now() - conn.connectedAt.getTime() : 0
-          const uptimeSec = Math.floor(uptimeMs / 1000)
-          const uptimeStr = uptimeSec < 60
-            ? `${uptimeSec}s`
-            : uptimeSec < 3600
-            ? `${Math.floor(uptimeSec / 60)}m ${uptimeSec % 60}s`
-            : `${Math.floor(uptimeSec / 3600)}h ${Math.floor((uptimeSec % 3600) / 60)}m`
+          const linkAge = describeLinkAge(conn.status, conn.connectedAt, conn.disconnectedAt, new Date(), conn.wasConnected)
           const channels = Array.from(st.joinedChannels)
           const isPrimary = conn === primary
 
           if (all.length === 1) {
-            lines.push(`${conn.status} to ${conn.config.host}:${conn.config.port} as ${conn.config.nick} (uptime: ${uptimeStr}, channels: ${channels.join(', ') || 'none'})`)
+            lines.push(`${conn.status} to ${conn.config.host}:${conn.config.port} as ${conn.config.nick} (${linkAge}, channels: ${channels.join(', ') || 'none'})`)
           } else {
-            lines.push(`  ${isPrimary ? '[primary] ' : ''}${conn.config.host}:${conn.config.port} as ${conn.config.nick} — status: ${conn.status}, uptime ${uptimeStr}, channels: ${channels.join(', ') || 'none'}`)
+            lines.push(`  ${isPrimary ? '[primary] ' : ''}${conn.config.host}:${conn.config.port} as ${conn.config.nick} — status: ${conn.status}, ${linkAge}, channels: ${channels.join(', ') || 'none'}`)
           }
         }
 
+        lines.push(...pendingLines)
         return { content: [{ type: 'text', text: lines.join('\n') }] }
       }
 

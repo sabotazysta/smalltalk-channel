@@ -127,3 +127,43 @@ describe('reconnectDelayMs', () => {
     expect(reconnectDelayMs(1000)).toBe(300000)
   })
 })
+
+describe('offline-for survives reconnect retries', () => {
+  test('first drop stamp is kept across retries; registered clears it', async () => {
+    const pool = new ConnectionPool(); pool.retryBaseMs = 20; pool.stableMs = 10_000
+    await pool.connect(CONFIG)
+    stub.instances[0].emit('registered')
+    stub.instances[0].emit('close')
+    const first = pool.getPendingRetries()[0]
+    expect(first.wasConnected).toBe(true)
+    const stamp = first.disconnectedAt!
+    expect(stamp).toBeInstanceOf(Date)
+    await sleep(60)
+    expect(stub.connectCalls).toBe(2)
+    const c1 = pool.getAll()[0]
+    expect(c1.wasConnected).toBe(true)
+    expect(c1.disconnectedAt).toEqual(stamp)
+    await sleep(30)
+    stub.instances[1].emit('close')          // failed retry
+    expect(pool.getPendingRetries()[0].disconnectedAt).toEqual(stamp)
+    await sleep(100)
+    expect(stub.connectCalls).toBe(3)
+    expect(pool.getAll()[0].disconnectedAt).toEqual(stamp)
+    stub.instances[2].emit('registered')
+    expect(pool.getAll()[0].disconnectedAt).toBeNull()
+    expect(pool.getPendingRetries()).toEqual([])
+    stub.instances[2].emit('close')          // new outage gets a NEW stamp
+    expect(pool.getPendingRetries()[0].disconnectedAt!.getTime()).toBeGreaterThan(stamp.getTime() - 1)
+    await pool.disconnect('irc.test')
+  })
+
+  test('never-registered link stays wasConnected=false across retries', async () => {
+    const pool = new ConnectionPool(); pool.retryBaseMs = 20
+    await pool.connect(CONFIG)
+    stub.instances[0].emit('close')
+    expect(pool.getPendingRetries()[0].wasConnected).toBe(false)
+    await sleep(60)
+    expect(pool.getAll()[0].wasConnected).toBe(false)
+    await pool.disconnect('irc.test')
+  })
+})

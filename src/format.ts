@@ -60,3 +60,56 @@ export function withChunkMarkers(chunks: string[]): string[] {
   if (chunks.length <= 1) return chunks
   return chunks.map((c, i) => chunkMarkerPrefix(i, chunks.length) + c)
 }
+
+// Link age for the `status` tool (2026-08-30, card #g5kcdy).
+//
+// The old status line read:
+//   disconnected to host:443 as Fido (uptime: 12h 58m, channels: #dev, #general)
+//
+// `uptime` was computed as now - connectedAt, and connectedAt is the stamp of the
+// last SUCCESSFUL REGISTRATION which `close` never clears. So on a dead link the
+// number keeps counting UP from the moment the bridge last worked, and reads as
+// "has been up for 13 hours" while nothing is connected — a success-shaped
+// message on a failed state, the same family as an IRC `send` that returns "sent"
+// on a read-only channel.
+//
+// It misled its own author for three consecutive readings: the value grows over
+// time under BOTH readings ("since the drop" / "since last registration"), so
+// watching it grow could not distinguish them, and it was reported as proof.
+// Hence `offline for` is measured from disconnectedAt — a separate stamp, so the
+// two can never be confused again.
+// ---------------------------------------------------------------------------
+
+export function formatDuration(ms: number): string {
+  const s = Math.max(0, Math.floor(ms / 1000))
+  if (s < 60) return `${s}s`
+  if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`
+  return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`
+}
+
+/**
+ * How long the link has been in its CURRENT state, labelled so the label can
+ * never be read as the opposite state. Returns the parenthesised fragment only.
+ *
+ * connected                      -> "uptime: 2h 5m"
+ * disconnected, was up before    -> "offline for: 12h 38m"
+ * disconnected, never registered -> "never connected"
+ */
+export function describeLinkAge(
+  status: 'connecting' | 'connected' | 'disconnected',
+  connectedAt: Date | null,
+  disconnectedAt: Date | null,
+  now: Date = new Date(),
+  wasConnected = true
+): string {
+  if (status === 'connected' && connectedAt) {
+    return `uptime: ${formatDuration(now.getTime() - connectedAt.getTime())}`
+  }
+  if (!wasConnected) return `never connected`
+  if (disconnectedAt) {
+    return `offline for: ${formatDuration(now.getTime() - disconnectedAt.getTime())}`
+  }
+  // Never registered and not connected: no honest duration exists. Say so
+  // rather than printing 0s, which looks like "just came up".
+  return connectedAt ? `offline for: unknown` : `never connected`
+}
