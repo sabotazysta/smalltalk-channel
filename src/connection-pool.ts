@@ -93,6 +93,13 @@ export class ConnectionPool {
   // kills us seconds after registering must keep backing off).
   private stableTimers = new Map<string, ReturnType<typeof setTimeout>>()
   public stableMs = 60_000
+  // Watchdog for a library reconnect that goes silent: irc-framework can emit
+  // `reconnecting` and then never emit `registered` or `close` again (observed:
+  // 64 min dead link, fido d5d52a3/313c330). Armed per key on `reconnecting`,
+  // re-armed by each new attempt. null = derive from the event: 3 x wait + 15s
+  // for the socket/registration to complete.
+  public reconnectWatchdogMs: number | null = null
+  private reconnectWatchdogs = new Map<string, ReturnType<typeof setTimeout>>()
   private primaryHost: string | null = null
 
   // Callbacks that consumers can hook into to react to IRC events per-connection.
@@ -169,6 +176,10 @@ export class ConnectionPool {
 
     // Wire up event forwarding before connecting
     client.on('registered', () => {
+      if (this.reconnectWatchdogs.has(key)) {
+        this.clearReconnectWatchdog(key)
+        process.stderr.write(`smalltalk: reconnect watchdog stood down for ${key} (registered)\n`)
+      }
       conn.status = 'connected'
       conn.connectedAt = new Date()
       clearTimeout(this.stableTimers.get(key))
@@ -262,9 +273,14 @@ export class ConnectionPool {
 
     client.on('reconnecting', (event: { attempt: number; max_retries: number; wait: number }) => {
       this.onReconnecting?.(conn, event)
+      this.armReconnectWatchdog(conn, config, key, event.wait)
     })
 
     client.on('close', (maybeErr?: Error | false) => {
+      if (this.reconnectWatchdogs.has(key)) {
+        this.clearReconnectWatchdog(key)
+        process.stderr.write(`smalltalk: reconnect watchdog stood down for ${key} (close; normal retry path)\n`)
+      }
       conn.status = 'disconnected'
       this.markDown(key, conn)
       conn.channels.clear()
@@ -295,15 +311,7 @@ export class ConnectionPool {
       // pool.disconnect() sets auto_reconnect=false first. Capped exponential backoff so a
       // permanent failure (bad password) cannot hot-loop.
       if (conn.client.options.auto_reconnect !== false && this.connections.get(key) === conn) {
-        this.connections.delete(key)
-        const attempt = this.retryAttempts.get(key) ?? 0
-        this.retryAttempts.set(key, attempt + 1)
-        this.retryConfigs.set(key, config)
-        this.retryTimers.set(key, setTimeout(() => {
-          this.retryTimers.delete(key)
-          this.retryConfigs.delete(key)
-          this.connect(config).catch(() => {})
-        }, reconnectDelayMs(attempt, this.retryBaseMs)))
+        this.scheduleRetry(key, config)
       }
     })
 
@@ -385,6 +393,43 @@ export class ConnectionPool {
     })
   }
 
+  // Drop the dead conn from the pool and retry with capped backoff. Shared by the
+  // `close` handler and the reconnect watchdog.
+  private scheduleRetry(key: string, config: ConnectionConfig): void {
+    this.connections.delete(key)
+    const attempt = this.retryAttempts.get(key) ?? 0
+    this.retryAttempts.set(key, attempt + 1)
+    this.retryConfigs.set(key, config)
+    this.retryTimers.set(key, setTimeout(() => {
+      this.retryTimers.delete(key)
+      this.retryConfigs.delete(key)
+      this.connect(config).catch(() => {})
+    }, reconnectDelayMs(attempt, this.retryBaseMs)))
+  }
+
+  private clearReconnectWatchdog(key: string): void {
+    clearTimeout(this.reconnectWatchdogs.get(key))
+    this.reconnectWatchdogs.delete(key)
+  }
+
+  private armReconnectWatchdog(conn: Connection, config: ConnectionConfig, key: string, waitMs: number): void {
+    this.clearReconnectWatchdog(key)
+    const ms = this.reconnectWatchdogMs ?? 3 * (waitMs || 3000) + 15_000
+    this.reconnectWatchdogs.set(key, setTimeout(() => {
+      this.reconnectWatchdogs.delete(key)
+      if (this.connections.get(key) !== conn || conn.status === 'connected') return
+      process.stderr.write(`smalltalk: reconnect watchdog fired for ${key} (no registered/close ${ms}ms after reconnecting); forcing retry\n`)
+      conn.status = 'disconnected'
+      this.markDown(key, conn)
+      conn.channels.clear()
+      // Detach BEFORE quit/end so they cannot re-enter the close handler (double retry).
+      try { conn.client.removeAllListeners() } catch { /* best-effort */ }
+      try { conn.client.quit() } catch { /* socket may be gone */ }
+      try { (conn.client as any).end?.() } catch { /* ditto */ }
+      this.scheduleRetry(key, config)
+    }, ms))
+  }
+
   private markDown(key: string, conn: Connection): void {
     if (conn.disconnectedAt === null) conn.disconnectedAt = new Date()
     if (!this.lastDownAt.has(key)) this.lastDownAt.set(key, conn.disconnectedAt)
@@ -413,6 +458,7 @@ export class ConnectionPool {
       const pending = resolveKey(this.retryTimers, host)
       if (pending) {
         clearTimeout(this.retryTimers.get(pending))
+        this.clearReconnectWatchdog(pending)
         this.retryTimers.delete(pending)
         this.retryAttempts.delete(pending)
         this.forgetHistory(pending)
@@ -422,6 +468,7 @@ export class ConnectionPool {
     }
     clearTimeout(this.retryTimers.get(key))
     this.retryTimers.delete(key)
+    this.clearReconnectWatchdog(key)
     clearTimeout(this.stableTimers.get(key))
     this.stableTimers.delete(key)
     this.retryAttempts.delete(key)
