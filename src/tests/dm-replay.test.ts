@@ -152,6 +152,28 @@ describe('runDmReplay', () => {
     expect(old.out.calls).toEqual([`bob@${iso(DM_REPLAY_MAX_AGE_MS)}`])
     expect(old.out.notices[0]).toContain('older than 24 h not replayed, from: bob')
   })
+  test('stale DM whose latest line is our own: no notice, watermark moves (no repeat on reconnect)', async () => {
+    const A = DM_REPLAY_MAX_AGE_MS
+    const state: DmState = { lastTs: iso(3 * A), delivered: [] }
+    const convo = { bob: [msg('bob', 'old question', 2.5 * A, 'q'), msg('agent', 'old answer', 1.5 * A, 'r')] }
+    const first = harness(state, convo)
+    await runDmReplay(first.deps)
+    expect(first.out.notices).toEqual([])
+    expect(first.out.delivered).toEqual([])
+    expect(Date.parse(state.lastTs)).toBeGreaterThanOrEqual(NOW - 1.5 * A)
+  })
+  test('stale inbound DM: noticed once, not on the next reconnect', async () => {
+    const A = DM_REPLAY_MAX_AGE_MS
+    const state: DmState = { lastTs: iso(3 * A), delivered: [] }
+    const convo = { bob: [msg('bob', 'old', 1.5 * A, 'o')] }
+    const first = harness(state, convo)
+    await runDmReplay(first.deps)
+    expect(first.out.notices.length).toBe(1)
+    expect(first.out.notices[0]).toContain('older than 24 h not replayed, from: bob')
+    const again = harness(state, convo)
+    await runDmReplay(again.deps)
+    expect(again.out.notices).toEqual([])
+  })
   test('more than the fetch limit from one sender: the NEWEST are delivered, the dropped ones are older', async () => {
     const n = DM_REPLAY_FETCH_LIMIT + 30
     const msgs = Array.from({ length: n }, (_, i) => msg('bob', `m${i}`, 50_000 - i, `id${i}`))
