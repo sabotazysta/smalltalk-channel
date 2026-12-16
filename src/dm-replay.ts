@@ -240,6 +240,8 @@ export async function runDmReplay(d: ReplayDeps): Promise<{ delivered: number; s
   for (const [nick, ts] of targets) {
     if (mine.has(nick.toLowerCase())) continue
     if (Date.parse(ts) <= Date.parse(listSince) - DM_REPLAY_OVERLAP_MS) continue
+    // too old to replay and already at/below the watermark: seen (and reported) on an earlier pass
+    if (Date.parse(ts) < cutoffMs && Date.parse(ts) <= Date.parse(listSince)) continue
     queries.set(nick, { since: minIso(listSince, pending[nick]), latest: ts })
   }
   for (const [nick, since] of Object.entries(pending)) {
@@ -253,7 +255,23 @@ export async function runDmReplay(d: ReplayDeps): Promise<{ delivered: number; s
   let maxSeen = Date.parse(state.lastTs)
   for (const [nick, q] of queries) {
     const sinceMs = Date.parse(q.since) - DM_REPLAY_OVERLAP_MS
-    if (q.latest !== undefined && Date.parse(q.latest) < cutoffMs) { olderThanCutoff.push(nick); delete pending[nick]; continue }
+    if (q.latest !== undefined && Date.parse(q.latest) < cutoffMs) {
+      // Everything here is too old to replay. Report it only if the newest message is inbound (a DM
+      // whose latest line is our own needs no notice), and move the watermark past it either way:
+      // lastTs otherwise stays put and the same notice fires on every reconnect.
+      try {
+        const newest = await d.fetchLatest(nick, new Date(sinceMs).toISOString(), 1)
+        if (newest.length === 0 || !mine.has(newest[newest.length - 1].nick.toLowerCase())) olderThanCutoff.push(nick)
+        delete pending[nick]
+        const lt = Date.parse(q.latest)
+        if (Number.isFinite(lt) && lt > maxSeen) maxSeen = lt
+      } catch (e) {
+        complete = false
+        pending[nick] = q.since
+        d.log?.(`history for ${nick} failed: ${e instanceof Error ? e.message : e}`)
+      }
+      continue
+    }
     if (sinceMs < cutoffMs) olderThanCutoff.push(nick)  // may also have pre-cutoff messages
     try {
       const got = await d.fetchLatest(nick, new Date(Math.max(sinceMs, cutoffMs)).toISOString(), DM_REPLAY_FETCH_LIMIT)
