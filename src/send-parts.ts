@@ -2,7 +2,7 @@
 // numbered [k/n] across the whole series. Extracted from server.ts so the transport can be
 // unit-tested — server.ts can't be imported from a test (top-level `await mcp.connect`).
 
-import { withChunkMarkers, CHUNK_MARKER_BUDGET } from './format'
+import { withChunkMarkers, CHUNK_MARKER_BUDGET, WIRE_LINE_SEP } from './format'
 
 // ---------------------------------------------------------------------------
 // Message chunking for signed messages
@@ -73,6 +73,42 @@ export function splitLines(text: string): string[] {
 }
 
 /**
+ * Pakuje KOLEJNE linie do wspolnego PRIVMSG-a az do limitu bajtow, zamiast wysylac
+ * kazda linie osobno (2026-09-17, warstwa 2 naprawy mnoznika). Laczone separatorem
+ * WIRE_LINE_SEP (U+23CE), ktory odbiorca z sklejaniem (coalesce.ts) zamienia z powrotem na \n.
+ *
+ * 🔴 ZMIENIA FORMAT W DRUCIE dla WSZYSTKICH odbiorcow: klient bez `unpackWireLines` (stary
+ * plugin, czlowiek w kliencie IRC) widzi glif ⏎ zamiast lamania. Dlatego jest za flaga
+ * SMALLTALK_PACK_LINES (domyslnie OFF) i nie dziala, gdy idzie wysylka multiline BATCH.
+ *
+ * Linia DLUZSZA niz budzet nie jest pakowana z sasiadami — jej kawalki ida jako wlasne
+ * czesci: sklejenie kawalka ucietego w srodku linii z NASTEPNA linia separatorem ⏎
+ * wstawiloby lamanie, ktorego w tresci nie bylo.
+ */
+export function packLines(lines: string[], maxBytes: number): string[] {
+  const out: string[] = []
+  let cur = ''
+  const flush = () => { if (cur) { out.push(cur); cur = '' } }
+
+  for (const line of lines) {
+    if (Buffer.byteLength(line, 'utf8') > maxBytes) {
+      flush()
+      out.push(...chunkLine(line, maxBytes))
+      continue
+    }
+    const candidate = cur ? cur + WIRE_LINE_SEP + line : line
+    if (Buffer.byteLength(candidate, 'utf8') <= maxBytes) {
+      cur = candidate
+    } else {
+      flush()
+      cur = line
+    }
+  }
+  flush()
+  return out
+}
+
+/**
  * Buduje WSZYSTKIE czesci jednej wysylki (calego `text`, po wszystkich liniach)
  * i numeruje je [k/n] przez cala serie — a nie osobno w obrebie kazdej linii.
  *
@@ -90,11 +126,14 @@ export function splitLines(text: string): string[] {
  *
  * Jedna czesc nie placi rezerwy i nie dostaje znacznika: pojedynczej wiadomosci nie da
  * sie zgubic „w polowie serii".
+ *
+ * `pack` = pakowanie linii (`packLines`); domyslnie off — patrz SMALLTALK_PACK_LINES.
  */
-export function buildSendParts(text: string): string[] {
+export function buildSendParts(text: string, pack = false): string[] {
   const lines = splitLines(text)
-  const split = (reserve: number) =>
-    lines.flatMap(l => chunkLine(l, SIGNED_BODY_MAX_BYTES - reserve))
+  const split = (reserve: number) => pack
+    ? packLines(lines, SIGNED_BODY_MAX_BYTES - reserve)
+    : lines.flatMap(l => chunkLine(l, SIGNED_BODY_MAX_BYTES - reserve))
   const bare = split(0)
   if (bare.length <= 1) return bare
   let parts = split(CHUNK_MARKER_BUDGET)

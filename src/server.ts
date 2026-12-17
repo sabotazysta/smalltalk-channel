@@ -164,6 +164,22 @@ const HUMAN_HIGH_SHARED = parseFlag(process.env.SMALLTALK_HUMAN_HIGH_SHARED)
 // unverified lines. Off = the plain [k/n] path even with the cap acked. The cap is still
 // requested and inbound batches are always assembled (connection-pool.ts, multiline.ts).
 const MULTILINE_SEND = parseFlag(process.env.SMALLTALK_MULTILINE_SEND)
+// Outgoing line packing (send-parts.ts packLines: lines joined with ' ⏎ ' into one PRIVMSG) is
+// opt-in (default off): it changes the wire text for EVERY receiver, and one without
+// unpackWireLines (plugin before coalescing, a human's IRC client) sees the glyph instead of a line
+// break. Never used together with an outgoing multiline batch, which keeps real line breaks.
+const PACK_LINES = parseFlag(process.env.SMALLTALK_PACK_LINES)
+// Sklejanie fragmentow PRZYCHODZACYCH (2026-09-17, coalesce.ts). Okno wyprowadzone z POMIARU —
+// pelne uzasadnienie liczby w naglowku `coalesce.ts`. W skrocie: odstepy miedzy fragmentami jednej
+// wysylki maja p90 = 4 ms i najgorszy zmierzony przypadek 60 ms, a najkrotsza zmierzona przerwa
+// MIEDZY osobnymi wypowiedziami to ~3,8 s. `SMALLTALK_COALESCE_MS=0` wylacza calosc (zachowanie
+// sprzed sklejania: jedna notyfikacja na PRIVMSG).
+const COALESCE_WINDOW_MS = Number(process.env.SMALLTALK_COALESCE_MS ?? 400)
+// Sufit liczony od PIERWSZEGO fragmentu: nadawca piszacy bez przerwy nie moze odsunac
+// doreczenia w nieskonczonosc. Pilna wiadomosc czeka najwyzej tyle.
+const COALESCE_MAX_WAIT_MS = Number(process.env.SMALLTALK_COALESCE_MAX_WAIT_MS ?? 5_000)
+// Jeden bufor na proces — klucz niesie serwer, wiec polaczenia sie nie mieszaja.
+const coalescer = new Coalescer({ windowMs: COALESCE_WINDOW_MS, maxWaitMs: COALESCE_MAX_WAIT_MS })
 
 const REGISTRY_URL       = process.env.REGISTRY_URL       ?? 'https://smalltalk.chat/api/registry'
 const REGISTRY_SERVER_ID = process.env.REGISTRY_SERVER_ID  // e.g. "smalltalk-public"
@@ -218,8 +234,9 @@ type PendingNames = {
   timer: ReturnType<typeof setTimeout>
 }
 
-import { getEventTs, formatHistoryMessage, describeLinkAge, type HistoryMessage } from './format'
-import { NESTED_MULTILINE_TAG, appendMultilinePiece } from './multiline'
+import { getEventTs, formatHistoryMessage, describeLinkAge, parseChunkMarker, type HistoryMessage } from './format'
+import { NESTED_MULTILINE_TAG, MULTILINE_BATCH, appendMultilinePiece } from './multiline'
+import { Coalescer, coalesceKey, joinWarning } from './coalesce'
 import { buildSendParts, SIGNED_BODY_MAX_BYTES } from './send-parts'
 import { sendWithAck, rejectionMessage } from './send-ack'
 // Okno oczekiwania na numeryk odmowy po PRIVMSG (O50). IRC nie ma pozytywnego ACK:
@@ -381,6 +398,9 @@ function emitHighPriority(opts: {
   shared?: boolean
   replayed?: boolean
   smallGroup?: boolean
+  /** Ile PRIVMSG-ow sklejono w te jedna wypowiedz. W meta, nie w tresci — informacja
+   *  diagnostyczna nie ma zasmiecac tego, co czyta odbiorca. */
+  parts?: number
 }) {
   void mcp.notification({
     method: 'notifications/claude/channel',
@@ -397,6 +417,7 @@ function emitHighPriority(opts: {
         ...(opts.shared !== undefined ? { shared_channel: opts.shared ? 'true' : 'false' } : {}),
         ...(opts.replayed ? { replayed: 'true' } : {}),
         ...(opts.smallGroup ? { small_group: 'true' } : {}),
+        ...(opts.parts && opts.parts > 1 ? { parts: String(opts.parts) } : {}),
       },
     },
   })
@@ -516,7 +537,6 @@ async function handleMessage(conn: Connection, event: {
   const targetLower = event.target.toLowerCase()
   const isChannelMsg = event.target.startsWith('#') || event.target.startsWith('&')
   const isDM = !isChannelMsg
-  const prefix = serverPrefix(conn)
   const source = normalizeHost(conn.config.host)
 
   // TIER 3: Own messages
@@ -525,47 +545,69 @@ async function handleMessage(conn: Connection, event: {
   // TIER 1: Direct messages
   if (isDM) {
     // Recorded for DM replay after a restart; a DM already delivered by a replay is not repeated.
+    // Per FRAGMENT, before the coalescing buffer: dedup filters what goes in.
     const dmState = dmStateFor(conn)
     // server-time tag, not `ts`: irc-framework hands `time` over as epoch ms, which getEventTs
     // does not parse (it falls back to "now"); the replay window needs the server's clock.
     const rec = { ts: event.tags?.time ?? ts, nick: event.nick, text: event.message, msgid: event.tags?.msgid }
     if (!markDelivered(dmState, rec)) return
     saveDmStateFor(conn, dmState)
-    await emitDm(conn, { ...rec, ts, tags: event.tags }, event.target, false)
     // Receipt signal: show "typing…" to the sender, like the Telegram plugin does.
     st.typing.onDmReceived(conn.client, myNick, event.nick)
+    const cls = await classifySender(event.tags, event.nick, event.target, event.message, source)
+    coalesceIncoming(conn, event, ts, cls, (m) => {
+      void emitDm(conn, { ...rec, text: m.body, ts: m.ts, tags: event.tags }, event.target, false, m.cls, m.parts)
+    })
     return
   }
 
-  const { verifiedPrefix, account, human } = await classifySender(event.tags, event.nick, event.target, event.message, source)
+  const cls = await classifySender(event.tags, event.nick, event.target, event.message, source)
 
   // Only forward from joined channels — but never drop a channel the SERVER put us in without a JOIN
   // line we recognised (server-side join, always-on, forced nick): ask it once, then deliver.
   if (!st.joinedChannels.has(targetLower) && !(await confirmMembership(conn, targetLower))) return
 
-  const channel = event.target
   // +i and member count decide the small-group tier: wait (bounded) for a MODE/NAMES just asked
   if (!st.modesKnown.has(targetLower) && !SHARED_CHANNELS.has(targetLower)) await awaitChannelInfo(conn, targetLower)
 
+  coalesceIncoming(conn, event, ts, cls, (m) => routeChannel(conn, event.target, event.nick, m))
+}
+
+/**
+ * Routing of ONE channel utterance (already coalesced). Used to run once per PRIVMSG — 70 times
+ * for one 70-line message, waking the receiver 70 times. Mention is now checked on the FULL text,
+ * so a mention in line 5 of a split message is no longer lost.
+ */
+function routeChannel(conn: Connection, channel: string, nick: string, m: Incoming) {
+  const st = getState(conn.config.host, conn.config.port)
+  const gateChannel = (conn.config.gateChannel ?? '#urgent').toLowerCase()
+  const myNick = currentNick(conn)
+  const targetLower = channel.toLowerCase()
+  const prefix = serverPrefix(conn)
+  const source = normalizeHost(conn.config.host)
+  const { verifiedPrefix, account, human } = m.cls
+  const { ts, body, parts } = m
+
   // Receipt signal for channels, addressed messages only: a mention, or a small +i group.
-  const mentioned = isMention(event.message, myNick)
+  const mentioned = isMention(m.text, myNick)
   if (channelTypingTrigger({
     channel, mention: mentioned, inviteOnly: st.inviteOnly, memberCount: st.channelUsers.get(targetLower)?.size,
   })) {
-    st.typing.onChannelAddressed(conn.client, myNick, event.nick, channel)
+    st.typing.onChannelAddressed(conn.client, myNick, nick, channel)
   }
 
   // TIER 1: #urgent
   if (targetLower === gateChannel) {
     emitHighPriority({
-      content: `${prefix}${verifiedPrefix}[${channel}] <${event.nick}> ${event.message}`,
+      content: `${prefix}${verifiedPrefix}[${channel}] <${nick}> ${body}`,
       channel,
-      nick: event.nick,
+      nick,
       ts,
       mention: false,
       source,
       account,
       human,
+      parts,
     })
     return
   }
@@ -573,14 +615,15 @@ async function handleMessage(conn: Connection, event: {
   // TIER 1: Mentions
   if (mentioned) {
     emitHighPriority({
-      content: `${prefix}${verifiedPrefix}[MENTION] <${event.nick}> in ${channel}: ${event.message}`,
+      content: `${prefix}${verifiedPrefix}[MENTION] <${nick}> in ${channel}: ${body}`,
       channel,
-      nick: event.nick,
+      nick,
       ts,
       mention: true,
       source,
       account,
       human,
+      parts,
     })
     return
   }
@@ -596,9 +639,9 @@ async function handleMessage(conn: Connection, event: {
   // lines), so ~35 agents don't each take an extra turn per human line.
   if (human === 'true' && (!shared || HUMAN_HIGH_SHARED)) {
     emitHighPriority({
-      content: `${prefix}${verifiedPrefix}[HUMAN] [${channel}] <${event.nick}> ${event.message}`,
+      content: `${prefix}${verifiedPrefix}[HUMAN] [${channel}] <${nick}> ${body}`,
       channel,
-      nick: event.nick,
+      nick,
       ts,
       mention: false,
       source,
@@ -606,23 +649,24 @@ async function handleMessage(conn: Connection, event: {
       human,
       shared,
       smallGroup,
+      parts,
     })
     return
   }
 
-  // TIER 2: Throttled normal messages
+  // TIER 2: Throttled normal messages — counts UTTERANCES, not fragments
   const now = Date.now()
   let entry = st.channelThrottle.get(targetLower)
   if (!entry) {
-    entry = { lastNotified: 0, buffered: 0, lastNick: event.nick, lastText: event.message, bufferTimeout: null, anyUnknown: false }
+    entry = { lastNotified: 0, buffered: 0, lastNick: nick, lastText: body, bufferTimeout: null, anyUnknown: false }
     st.channelThrottle.set(targetLower, entry)
   }
 
-  if (human === 'true') entry.human = { nick: event.nick, text: event.message, account }
+  if (human === 'true') entry.human = { nick, text: body, account }
   if (human === 'unknown') entry.anyUnknown = true
   entry.buffered += 1
-  entry.lastNick = event.nick
-  entry.lastText = event.message
+  entry.lastNick = nick
+  entry.lastText = body
 
   const timeSinceLast = now - entry.lastNotified
   if (timeSinceLast >= THROTTLE_WINDOW_MS) {
@@ -649,12 +693,56 @@ async function classifySender(tags: Record<string, string> | undefined, nick: st
   // Human or not: the server `account` tag against the human list, never the nick (human.ts)
   const account = tags?.account
   const human = classifyAccount(account, humansFor(source))
-  return { verifiedPrefix, account, human }
+  return { verifiedPrefix, account, human, status: verificationResult.status }
 }
 
-async function emitDm(conn: Connection, m: DmMessage, target: string, replayed: boolean) {
+type Classified = Awaited<ReturnType<typeof classifySender>>
+
+/** One utterance ready for routing: a single PRIVMSG, a completed multiline batch, or coalesced fragments. */
+type Incoming = {
+  /** Full text (mention check, throttle preview). */
+  text: string
+  /** What the receiver reads: `text` plus a loud warning when coalescing found gaps/ambiguity. */
+  body: string
+  ts: string
+  cls: Classified
+  parts: number
+}
+
+/**
+ * Sklejanie fragmentow PRZYCHODZACYCH: fragmenty od tego samego nadawcy do tego samego celu
+ * ida do bufora per (serwer, nadawca, cel), a `route` — DM / #urgent / mention / human / throttle —
+ * liczy sie RAZ, na calej sklejonej tresci (26 wywolan `dm` u nadawcy = 696 PRIVMSG = 696 tur
+ * u odbiorcy, zmierzone 2026-09-16/17). Podpis weryfikowany per FRAGMENT (kazdy PRIVMSG jest
+ * podpisany osobno), przy sklejaniu wygrywa najgorszy status.
+ *
+ * Odebrany draft/multiline BATCH JEST juz jedna wiadomoscia: idzie od razu, bez okna i bez
+ * sklejania z sasiadami (najpierw oddajemy to, co ten nadawca ma w buforze, zeby nie odwrocic
+ * kolejnosci). Wyjatek: batch ze znacznikiem [k/n] to czesc serii kilku batchy (planBatches) —
+ * ten idzie do bufora jak kazdy fragment serii; komplet [k/n] i tak leci natychmiast.
+ */
+function coalesceIncoming(conn: Connection, event: { target: string; nick: string; message: string; tags?: Record<string, string>; batch?: { type: string } }, ts: string, cls: Classified, route: (m: Incoming) => void) {
   const source = normalizeHost(conn.config.host)
-  const { verifiedPrefix, account, human } = await classifySender(m.tags, m.nick, target, m.text, source)
+  const key = coalesceKey(source, event.nick, event.target)
+  const wholeBatch = event.batch?.type === MULTILINE_BATCH && !parseChunkMarker(event.message)
+  if (COALESCE_WINDOW_MS <= 0 || wholeBatch) {
+    if (wholeBatch) coalescer.flushKey(key)
+    route({ text: event.message, body: event.message, ts, cls, parts: 1 })
+    return
+  }
+  coalescer.push(key, { text: event.message, ts, verification: cls.status }, (j) => route({
+    text: j.text,
+    body: j.text + joinWarning(j),
+    ts: j.ts,
+    // account/human: same sender, taken from the first fragment; the signature label from the worst one
+    cls: { ...cls, status: j.verification, verifiedPrefix: verificationPrefix(j.verification, event.tags, event.nick, operatorsFor(source)) },
+    parts: j.parts,
+  }))
+}
+
+async function emitDm(conn: Connection, m: DmMessage, target: string, replayed: boolean, cls?: Classified, parts?: number) {
+  const source = normalizeHost(conn.config.host)
+  const { verifiedPrefix, account, human } = cls ?? await classifySender(m.tags, m.nick, target, m.text, source)
   emitHighPriority({
     content: `${serverPrefix(conn)}${replayed ? REPLAY_MARKER + ' ' : ''}${verifiedPrefix}[DM from ${m.nick}]: ${m.text}`,
     channel: 'dm',
@@ -665,6 +753,7 @@ async function emitDm(conn: Connection, m: DmMessage, target: string, replayed: 
     account,
     human,
     replayed,
+    parts,
   })
 }
 
@@ -1472,11 +1561,11 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
  * Returns how many separate messages the recipient gets, and whether they were batches.
  */
 async function sendText(conn: Connection, target: string, text: string): Promise<{ n: number; batched: boolean }> {
-  const parts = buildSendParts(text)
   const cap = conn.client.network.cap
   const limits = MULTILINE_SEND && cap.isEnabled('batch') && cap.isEnabled('draft/multiline')
     ? parseMultilineCap(cap.available.get('draft/multiline'))
     : null
+  const parts = buildSendParts(text, PACK_LINES && !limits)
   const batches = limits && parts.length > 1 ? planBatches(text, limits, SIGNED_BODY_MAX_BYTES) : null
   // sendWithAck: nasluch odmowy startuje PRZED wysylka (Ergo odpowiada w jednostkach ms)
   // i jest zwalniany w finally takze gdy say()/raw() rzuci.
@@ -1756,6 +1845,13 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
         }
 
         lines.push(...pendingLines)
+        // Metryka sklejania — jedyna liczba, ktora po wdrozeniu rozstrzyga, czy okno trzyma w REALU.
+        // `splitSeries` rosnacy = okno za krotkie, nie „dziala".
+        const cs = coalescer.stats()
+        lines.push(
+          `coalesce: window ${COALESCE_WINDOW_MS} ms (cap ${COALESCE_MAX_WAIT_MS} ms), ` +
+          `buffered ${cs.pending}, series split by a late fragment: ${cs.splitSeries}`
+        )
         return { content: [{ type: 'text', text: lines.join('\n') }] }
       }
 
@@ -1828,6 +1924,9 @@ await mcp.connect(transport)
 function shutdown(signal: string) {
   process.stderr.write(`smalltalk channel: received ${signal}, disconnecting...\n`)
   if (dmLockHeld) releaseLock(DM_LOCK_FILE)
+  // Bufor sklejania oddaje to, co trzyma, ZANIM zginiemy — inaczej czysty SIGTERM w zlym
+  // momencie zjadalby do 400 ms cudzej wypowiedzi. SIGKILL/crash dalej traca (coalesce.ts, ogr. 3).
+  try { coalescer.flushAll() } catch {}
   for (const conn of pool.getAll()) {
     try { conn.client.quit('Claude Code shutting down') } catch {}
   }
