@@ -29,7 +29,7 @@ import { verifyMessage, signMessage, preloadIdentityKey, verificationPrefix, res
 import { classifyAccount, parseChannelList, parseFlag, resolveHumanAccounts, summaryContent, type HumanFlag } from './human'
 import { parseWhoisChannels, unionChannels, sameNick } from './channels.js'
 import { TypingTracker, channelTypingTrigger, applyChannelModes, isMention, isSmallGroup } from './typing.js'
-import { loadDmState, saveDmState, markDelivered, isDelivered, dedupKey, runDmReplay, acquireLock, releaseLock, REPLAY_MARKER, type DmState, type DmMessage } from './dm-replay.js'
+import { loadDmState, saveDmState, markDelivered, isDelivered, dedupKey, runDmReplay, acquireLock, releaseLock, clampToInFlight, holdInFlight, REPLAY_MARKER, type DmState, type DmMessage, type InFlight } from './dm-replay.js'
 
 // ---------------------------------------------------------------------------
 // Config
@@ -308,7 +308,7 @@ type ConnState = {
   dmReplayRunning: boolean
   dmReplayAgain: boolean
   dmReplaySince: string | undefined  // state.lastTs snapshot taken at REGISTERED
-  dmInFlight: Set<string>  // dedup keys of live DM fragments accepted but not yet marked delivered
+  dmInFlight: InFlight  // live DM fragments accepted but not yet delivered: dedup key -> server-time ms
 }
 
 const connStates = new Map<string, ConnState>()
@@ -350,7 +350,7 @@ function getState(host: string, port: number): ConnState {
       dmReplayRunning: false,
       dmReplayAgain: false,
       dmReplaySince: undefined,
-      dmInFlight: new Set(),
+      dmInFlight: new Map(),
     }
     connStates.set(key, s)
   }
@@ -577,13 +577,15 @@ async function handleMessage(conn: Connection, event: {
     // would skip them. Marking happens in deliverDm, after the notification went out.
     const k = dedupKey(rec)
     if (isDelivered(dmState, rec) || st.dmInFlight.has(k)) return
-    st.dmInFlight.add(k)
-    // Receipt signal: show "typing…" to the sender, like the Telegram plugin does.
-    st.typing.onDmReceived(conn.client, myNick, event.nick)
-    const cls = await classifySender(event.tags, event.nick, event.target, event.message, source)
-    coalesceIncoming(conn, event, ts, cls, (m) => {
-      trackDelivery(deliverDm(conn, { ...rec, text: m.body, ts: m.ts, tags: event.tags }, event.target, m))
-    }, rec)
+    // In flight until delivered; released at once if anything throws before the buffer has it.
+    await holdInFlight(st.dmInFlight, k, rec.ts, async () => {
+      // Receipt signal: show "typing…" to the sender, like the Telegram plugin does.
+      st.typing.onDmReceived(conn.client, myNick, event.nick)
+      const cls = await classifySender(event.tags, event.nick, event.target, event.message, source)
+      coalesceIncoming(conn, event, ts, cls, (m) => {
+        trackDelivery(deliverDm(conn, { ...rec, text: m.body, ts: m.ts, tags: event.tags }, event.target, m))
+      }, rec)
+    })
     return
   }
 
@@ -616,9 +618,12 @@ async function deliverDm(conn: Connection, m: DmMessage, target: string, inc: In
   try {
     await emitDm(conn, m, target, false, inc.cls, inc.parts)
     if (clientGone) return
+    for (const r of recs) st.dmInFlight.delete(dedupKey(r))
     const dmState = dmStateFor(conn)
     let changed = false
     for (const r of recs) changed = markDelivered(dmState, r) || changed
+    // another sender's DM may still be buffered with an older ts: the watermark stays below it
+    clampToInFlight(dmState, st.dmInFlight)
     if (changed) saveDmStateFor(conn, dmState)
   } catch (e) {
     process.stderr.write(`smalltalk: WARNING DM notification failed, not marked delivered (replay will retry): ${e instanceof Error ? e.message : e}\n`)
@@ -940,12 +945,14 @@ async function replayMissedDms(conn: Connection): Promise<void> {
         nowMs: Date.now(),
         listTargetsPage: (since, limit) => chathistoryTargetsPage(conn, since, limit),
         fetchLatest: (n, since, limit) => chathistoryLatest(conn, n, since, limit),
+        // a live fragment still in the coalesce buffer is delivered by its flush, not twice
+        skip: (m) => st.dmInFlight.has(dedupKey(m)),
         deliver: (m) => emitDm(conn, m, currentNick(conn), true),
         notice: (text) => emitHighPriority({
           content: `${serverPrefix(conn)}${text}`, channel: 'dm', nick: '*', ts: new Date().toISOString(),
           mention: false, source: host, human: 'unknown', replayed: true,
         }),
-        save: (s) => { st.dm = s; saveDmStateFor(conn, s) },
+        save: (s) => { clampToInFlight(s, st.dmInFlight); st.dm = s; saveDmStateFor(conn, s) },
         log: (line) => process.stderr.write(`smalltalk: [${host}] DM replay: ${line}\n`),
       })
       logConnEvent(

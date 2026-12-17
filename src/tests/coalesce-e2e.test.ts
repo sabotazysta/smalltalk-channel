@@ -118,6 +118,29 @@ describe('incoming coalescing (server.ts wiring)', () => {
     expect(after!.lastTs).toBe(before!.lastTs)
   }, 20000)
 
+  test('two senders: A flushes while B is still buffered, then stdin EOF ⇒ watermark stays below B', async () => {
+    const { ircd, plugin } = await boot()
+    await sleep(200)
+    const tB = new Date(Date.now() + 1000).toISOString()
+    const tA1 = new Date(Date.now() + 2000).toISOString()
+    const tA2 = new Date(Date.now() + 3000).toISOString()
+    ircd.send(`@time=${tB};msgid=b-1 :kacper!u@h PRIVMSG chilli :[1/2] czeka w buforze`)
+    await sleep(50)
+    ircd.send(dmLine('a-1', tA1, '[1/2] raz'))
+    ircd.send(dmLine('a-2', tA2, '[2/2] dwa'))  // complete series ⇒ immediate flush, marks A delivered
+    await sleep(250)  // A delivered and saved, B still inside its 400 ms window
+    const mid = dmState(plugin)!
+    expect(mid.delivered).toContain('id:a-2')  // A's save happened, so the check below is not vacuous
+    expect(mid.delivered).not.toContain('id:b-1')
+    const exited = new Promise<void>((r) => plugin.proc.on('close', () => r()))
+    plugin.proc.stdin!.end()
+    await Promise.race([exited, sleep(3000)])
+    const after = dmState(plugin)!
+    expect(after.delivered).not.toContain('id:b-1')
+    // replay after the restart fetches DMs newer than lastTs: B's fragment must be above it
+    expect(Date.parse(after.lastTs)).toBeLessThan(Date.parse(tB))
+  }, 20000)
+
   test('normal flush ⇒ every fragment recorded, and only AFTER the notification', async () => {
     const { ircd, plugin } = await boot()
     await sleep(200)

@@ -88,6 +88,41 @@ export function isDelivered(state: DmState, m: { ts: string; nick: string; text:
   return state.delivered.includes(dedupKey(m))
 }
 
+/**
+ * Live DM fragments accepted but not yet delivered (dedup key -> server-time ms). They sit in the
+ * coalesce buffer for up to its max wait, while ANOTHER sender's DM may be delivered and move
+ * lastTs past them; a restart then would replay only what is newer than lastTs and lose them.
+ */
+export type InFlight = Map<string, number>
+
+/**
+ * Keep the replay watermark strictly below every DM still in flight: lastTs = earliest - 1 ms when
+ * it got there or past it (a lower watermark only costs re-fetches, which msgid dedup drops).
+ */
+export function clampToInFlight(state: DmState, inFlight: InFlight): void {
+  let earliest = Infinity
+  for (const t of inFlight.values()) if (Number.isFinite(t) && t < earliest) earliest = t
+  if (earliest === Infinity) return
+  if (Date.parse(state.lastTs) >= earliest) state.lastTs = new Date(earliest - 1).toISOString()
+}
+
+/**
+ * Put a live fragment in flight and run the work that hands it to the buffer. If that work throws
+ * the key is released — left behind, it would silently drop every live repeat of the DM forever.
+ * On success the key stays until the delivery (or its failure) releases it.
+ */
+export async function holdInFlight<T>(inFlight: InFlight, key: string, ts: string, work: () => Promise<T>): Promise<T> {
+  inFlight.set(key, Date.parse(ts))
+  let handedOff = false
+  try {
+    const r = await work()
+    handedOff = true
+    return r
+  } finally {
+    if (!handedOff) inFlight.delete(key)
+  }
+}
+
 export type ReplayPlan = {
   deliver: DmMessage[]
   /** Not delivered because of the count cap, per sender. */
@@ -159,6 +194,8 @@ export type ReplayDeps = {
   sinceTs?: string
   myNicks: string[]
   nowMs: number
+  /** Not delivered nor marked by this pass (a live fragment still in flight). */
+  skip?: (m: DmMessage) => boolean
   /**
    * One page of CHATHISTORY TARGETS from `sinceIso` to the end of time, oldest-active first (ergo's
    * order when start < end): DM correspondents (channels already filtered out) with their latest ts.
@@ -294,6 +331,9 @@ export async function runDmReplay(d: ReplayDeps): Promise<{ delivered: number; s
   const notice = summaryNotice(plan, olderThanCutoff.filter((n, i, a) => a.indexOf(n) === i), DM_REPLAY_MAX_AGE_MS, targetsTruncated, truncatedNicks)
   if (notice) d.notice(notice)
   for (const m of plan.deliver) {
+    // still in the live coalesce buffer: the live flush delivers (and marks) it — not marked here,
+    // so a flush lost to a restart is replayed next time
+    if (d.skip?.(m)) continue
     if (!markDelivered(state, m)) continue  // a live delivery got there first
     await d.deliver(m)
   }
