@@ -29,7 +29,7 @@ import { verifyMessage, signMessage, preloadIdentityKey, verificationPrefix, res
 import { classifyAccount, parseChannelList, parseFlag, resolveHumanAccounts, summaryContent, type HumanFlag } from './human'
 import { parseWhoisChannels, unionChannels, sameNick } from './channels.js'
 import { TypingTracker, channelTypingTrigger, applyChannelModes, isMention, isSmallGroup } from './typing.js'
-import { loadDmState, saveDmState, markDelivered, runDmReplay, acquireLock, releaseLock, REPLAY_MARKER, type DmState, type DmMessage } from './dm-replay.js'
+import { loadDmState, saveDmState, markDelivered, isDelivered, dedupKey, runDmReplay, acquireLock, releaseLock, REPLAY_MARKER, type DmState, type DmMessage } from './dm-replay.js'
 
 // ---------------------------------------------------------------------------
 // Config
@@ -174,12 +174,31 @@ const PACK_LINES = parseFlag(process.env.SMALLTALK_PACK_LINES)
 // wysylki maja p90 = 4 ms i najgorszy zmierzony przypadek 60 ms, a najkrotsza zmierzona przerwa
 // MIEDZY osobnymi wypowiedziami to ~3,8 s. `SMALLTALK_COALESCE_MS=0` wylacza calosc (zachowanie
 // sprzed sklejania: jedna notyfikacja na PRIVMSG).
-const COALESCE_WINDOW_MS = Number(process.env.SMALLTALK_COALESCE_MS ?? 400)
+// Zla wartosc (nie-liczba, ujemna) dawala NaN ⇒ okno ~0 ms PO CICHU. Teraz: glosno na stderr + domyslna.
+function envMs(name: string, def: number): number {
+  const raw = process.env[name]
+  if (raw === undefined || raw.trim() === '') return def
+  const v = Number(raw)
+  if (!Number.isFinite(v) || v < 0) {
+    process.stderr.write(`smalltalk: WARNING invalid ${name}=${JSON.stringify(raw)} (want a number >= 0) — using default ${def} ms\n`)
+    return def
+  }
+  return v
+}
+const COALESCE_WINDOW_MS = envMs('SMALLTALK_COALESCE_MS', 400)
 // Sufit liczony od PIERWSZEGO fragmentu: nadawca piszacy bez przerwy nie moze odsunac
 // doreczenia w nieskonczonosc. Pilna wiadomosc czeka najwyzej tyle.
-const COALESCE_MAX_WAIT_MS = Number(process.env.SMALLTALK_COALESCE_MAX_WAIT_MS ?? 5_000)
+const COALESCE_MAX_WAIT_MS = envMs('SMALLTALK_COALESCE_MAX_WAIT_MS', 5_000)
 // Jeden bufor na proces — klucz niesie serwer, wiec polaczenia sie nie mieszaja.
 const coalescer = new Coalescer({ windowMs: COALESCE_WINDOW_MS, maxWaitMs: COALESCE_MAX_WAIT_MS })
+// Live DM deliveries still in flight (shutdown waits for them before releasing the DM lock).
+const deliveries = new Set<Promise<void>>()
+function trackDelivery(p: Promise<void>): void {
+  deliveries.add(p)
+  void p.finally(() => deliveries.delete(p))
+}
+// Set on stdin EOF/close: the MCP client is gone, a notification written now reaches nobody.
+let clientGone = false
 
 const REGISTRY_URL       = process.env.REGISTRY_URL       ?? 'https://smalltalk.chat/api/registry'
 const REGISTRY_SERVER_ID = process.env.REGISTRY_SERVER_ID  // e.g. "smalltalk-public"
@@ -289,6 +308,7 @@ type ConnState = {
   dmReplayRunning: boolean
   dmReplayAgain: boolean
   dmReplaySince: string | undefined  // state.lastTs snapshot taken at REGISTERED
+  dmInFlight: Set<string>  // dedup keys of live DM fragments accepted but not yet marked delivered
 }
 
 const connStates = new Map<string, ConnState>()
@@ -330,6 +350,7 @@ function getState(host: string, port: number): ConnState {
       dmReplayRunning: false,
       dmReplayAgain: false,
       dmReplaySince: undefined,
+      dmInFlight: new Set(),
     }
     connStates.set(key, s)
   }
@@ -401,8 +422,8 @@ function emitHighPriority(opts: {
   /** Ile PRIVMSG-ow sklejono w te jedna wypowiedz. W meta, nie w tresci — informacja
    *  diagnostyczna nie ma zasmiecac tego, co czyta odbiorca. */
   parts?: number
-}) {
-  void mcp.notification({
+}): Promise<void> {
+  return mcp.notification({
     method: 'notifications/claude/channel',
     params: {
       content: opts.content,
@@ -550,14 +571,19 @@ async function handleMessage(conn: Connection, event: {
     // server-time tag, not `ts`: irc-framework hands `time` over as epoch ms, which getEventTs
     // does not parse (it falls back to "now"); the replay window needs the server's clock.
     const rec = { ts: event.tags?.time ?? ts, nick: event.nick, text: event.message, msgid: event.tags?.msgid }
-    if (!markDelivered(dmState, rec)) return
-    saveDmStateFor(conn, dmState)
+    // Only a NON-mutating check here. markDelivered advances lastTs, so doing it before the
+    // fragment reaches the receiver would let a bridge dying with a non-empty coalesce buffer
+    // (stdin EOF on a normal Claude restart) persist undelivered DMs as delivered — and replay
+    // would skip them. Marking happens in deliverDm, after the notification went out.
+    const k = dedupKey(rec)
+    if (isDelivered(dmState, rec) || st.dmInFlight.has(k)) return
+    st.dmInFlight.add(k)
     // Receipt signal: show "typing…" to the sender, like the Telegram plugin does.
     st.typing.onDmReceived(conn.client, myNick, event.nick)
     const cls = await classifySender(event.tags, event.nick, event.target, event.message, source)
     coalesceIncoming(conn, event, ts, cls, (m) => {
-      void emitDm(conn, { ...rec, text: m.body, ts: m.ts, tags: event.tags }, event.target, false, m.cls, m.parts)
-    })
+      trackDelivery(deliverDm(conn, { ...rec, text: m.body, ts: m.ts, tags: event.tags }, event.target, m))
+    }, rec)
     return
   }
 
@@ -578,6 +604,29 @@ async function handleMessage(conn: Connection, event: {
  * for one 70-line message, waking the receiver 70 times. Mention is now checked on the FULL text,
  * so a mention in line 5 of a split message is no longer lost.
  */
+/**
+ * Emit one (possibly coalesced) live DM, THEN record every fragment as delivered for DM replay.
+ * Not marked when the send fails or the MCP client is already gone (stdin EOF: the write goes to
+ * a dead pipe and still "succeeds") — replay after the restart delivers them again; a duplicate
+ * there is the price, a silent loss is not acceptable.
+ */
+async function deliverDm(conn: Connection, m: DmMessage, target: string, inc: Incoming): Promise<void> {
+  const st = getState(conn.config.host, conn.config.port)
+  const recs = inc.refs as Array<{ ts: string; nick: string; text: string; msgid?: string }>
+  try {
+    await emitDm(conn, m, target, false, inc.cls, inc.parts)
+    if (clientGone) return
+    const dmState = dmStateFor(conn)
+    let changed = false
+    for (const r of recs) changed = markDelivered(dmState, r) || changed
+    if (changed) saveDmStateFor(conn, dmState)
+  } catch (e) {
+    process.stderr.write(`smalltalk: WARNING DM notification failed, not marked delivered (replay will retry): ${e instanceof Error ? e.message : e}\n`)
+  } finally {
+    for (const r of recs) st.dmInFlight.delete(dedupKey(r))
+  }
+}
+
 function routeChannel(conn: Connection, channel: string, nick: string, m: Incoming) {
   const st = getState(conn.config.host, conn.config.port)
   const gateChannel = (conn.config.gateChannel ?? '#urgent').toLowerCase()
@@ -598,7 +647,7 @@ function routeChannel(conn: Connection, channel: string, nick: string, m: Incomi
 
   // TIER 1: #urgent
   if (targetLower === gateChannel) {
-    emitHighPriority({
+    void emitHighPriority({
       content: `${prefix}${verifiedPrefix}[${channel}] <${nick}> ${body}`,
       channel,
       nick,
@@ -614,7 +663,7 @@ function routeChannel(conn: Connection, channel: string, nick: string, m: Incomi
 
   // TIER 1: Mentions
   if (mentioned) {
-    emitHighPriority({
+    void emitHighPriority({
       content: `${prefix}${verifiedPrefix}[MENTION] <${nick}> in ${channel}: ${body}`,
       channel,
       nick,
@@ -638,7 +687,7 @@ function routeChannel(conn: Connection, channel: string, nick: string, m: Incomi
   // SMALLTALK_HUMAN_HIGH_SHARED: there it rides in the summary below (shown in preference to agent
   // lines), so ~35 agents don't each take an extra turn per human line.
   if (human === 'true' && (!shared || HUMAN_HIGH_SHARED)) {
-    emitHighPriority({
+    void emitHighPriority({
       content: `${prefix}${verifiedPrefix}[HUMAN] [${channel}] <${nick}> ${body}`,
       channel,
       nick,
@@ -707,6 +756,8 @@ type Incoming = {
   ts: string
   cls: Classified
   parts: number
+  /** `ref` of every fragment (DM records to mark delivered after the notification went out). */
+  refs: unknown[]
 }
 
 /**
@@ -721,29 +772,31 @@ type Incoming = {
  * kolejnosci). Wyjatek: batch ze znacznikiem [k/n] to czesc serii kilku batchy (planBatches) —
  * ten idzie do bufora jak kazdy fragment serii; komplet [k/n] i tak leci natychmiast.
  */
-function coalesceIncoming(conn: Connection, event: { target: string; nick: string; message: string; tags?: Record<string, string>; batch?: { type: string } }, ts: string, cls: Classified, route: (m: Incoming) => void) {
+function coalesceIncoming(conn: Connection, event: { target: string; nick: string; message: string; tags?: Record<string, string>; batch?: { type: string } }, ts: string, cls: Classified, route: (m: Incoming) => void, ref?: unknown) {
   const source = normalizeHost(conn.config.host)
   const key = coalesceKey(source, event.nick, event.target)
   const wholeBatch = event.batch?.type === MULTILINE_BATCH && !parseChunkMarker(event.message)
   if (COALESCE_WINDOW_MS <= 0 || wholeBatch) {
     if (wholeBatch) coalescer.flushKey(key)
-    route({ text: event.message, body: event.message, ts, cls, parts: 1 })
+    route({ text: event.message, body: event.message, ts, cls, parts: 1, refs: ref === undefined ? [] : [ref] })
     return
   }
-  coalescer.push(key, { text: event.message, ts, verification: cls.status }, (j) => route({
+  coalescer.push(key, { text: event.message, ts, verification: cls.status, human: cls.human, ref }, (j) => route({
     text: j.text,
     body: j.text + joinWarning(j),
     ts: j.ts,
-    // account/human: same sender, taken from the first fragment; the signature label from the worst one
-    cls: { ...cls, status: j.verification, verifiedPrefix: verificationPrefix(j.verification, event.tags, event.nick, operatorsFor(source)) },
+    // account: same sender, taken from the first fragment; the signature label and the human tier
+    // from the WORST fragment — one unattested fragment can't ride on the first one's priority
+    cls: { ...cls, status: j.verification, human: j.human ?? cls.human, verifiedPrefix: verificationPrefix(j.verification, event.tags, event.nick, operatorsFor(source)) },
     parts: j.parts,
+    refs: j.refs,
   }))
 }
 
-async function emitDm(conn: Connection, m: DmMessage, target: string, replayed: boolean, cls?: Classified, parts?: number) {
+async function emitDm(conn: Connection, m: DmMessage, target: string, replayed: boolean, cls?: Classified, parts?: number): Promise<void> {
   const source = normalizeHost(conn.config.host)
   const { verifiedPrefix, account, human } = cls ?? await classifySender(m.tags, m.nick, target, m.text, source)
-  emitHighPriority({
+  await emitHighPriority({
     content: `${serverPrefix(conn)}${replayed ? REPLAY_MARKER + ' ' : ''}${verifiedPrefix}[DM from ${m.nick}]: ${m.text}`,
     channel: 'dm',
     nick: m.nick,
@@ -1921,24 +1974,34 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
 const transport = new StdioServerTransport()
 await mcp.connect(transport)
 
+let shuttingDown = false
 function shutdown(signal: string) {
+  if (shuttingDown) return  // stdin 'end' and 'close' both fire
+  shuttingDown = true
   process.stderr.write(`smalltalk channel: received ${signal}, disconnecting...\n`)
-  if (dmLockHeld) releaseLock(DM_LOCK_FILE)
   // Bufor sklejania oddaje to, co trzyma, ZANIM zginiemy — inaczej czysty SIGTERM w zlym
-  // momencie zjadalby do 400 ms cudzej wypowiedzi. SIGKILL/crash dalej traca (coalesce.ts, ogr. 3).
+  // momencie zjadalby do 400 ms cudzej wypowiedzi. DM-y oznaczamy jako doreczone dopiero po
+  // wyslaniu (deliverDm), a po stdin EOF wcale — replay je odda. SIGKILL/crash: coalesce.ts, ogr. 3.
   try { coalescer.flushAll() } catch {}
   for (const conn of pool.getAll()) {
     try { conn.client.quit('Claude Code shutting down') } catch {}
   }
+  // The lock goes once the flushed deliveries have recorded their DM state (bounded wait), and no
+  // write after it: the next process may already own the file.
+  void Promise.race([Promise.allSettled([...deliveries]), new Promise((r) => setTimeout(r, 300))]).then(() => {
+    if (dmLockHeld) releaseLock(DM_LOCK_FILE)
+    dmLockHeld = false
+  })
   setTimeout(() => process.exit(0), 500)
 }
 
 process.on('SIGTERM', () => shutdown('SIGTERM'))
 process.on('SIGINT',  () => shutdown('SIGINT'))
 // MCP client gone (stdin EOF): exit instead of living on as an orphan that keeps consuming DMs
-// nobody will see — and holding the DM replay state.
-process.stdin.on('end', () => shutdown('stdin EOF'))
-process.stdin.on('close', () => shutdown('stdin closed'))
+// nobody will see — and holding the DM replay state. Nothing sent from now on reaches anyone,
+// so DMs flushed now are NOT marked delivered (deliverDm).
+process.stdin.on('end', () => { clientGone = true; shutdown('stdin EOF') })
+process.stdin.on('close', () => { clientGone = true; shutdown('stdin closed') })
 process.on('exit', () => { if (dmLockHeld) releaseLock(DM_LOCK_FILE) })
 
 process.on('uncaughtException', (err: Error) => {

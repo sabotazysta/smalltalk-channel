@@ -8,7 +8,7 @@
 // Run: bun test src/tests/coalesce.test.ts
 
 import { test, expect, describe } from 'bun:test'
-import { Coalescer, coalesceKey, join, joinWarning, worstVerification, type Fragment, type Joined } from '../coalesce'
+import { Coalescer, coalesceKey, join, joinWarning, worstVerification, worstHuman, type Fragment, type Joined } from '../coalesce'
 import { buildSendParts, packLines, chunkLine, SIGNED_BODY_MAX_BYTES } from '../send-parts'
 import { WIRE_LINE_SEP, parseChunkMarker, CHUNK_MARKER_BUDGET } from '../format'
 
@@ -436,5 +436,20 @@ describe('zmierzone straty — spisane jawnie, nie ukryte', () => {
     const joined = join(buildSendParts(long, true).map(p => frag(p)))
     expect(joined.text).not.toBe(long)
     expect(joined.text.replace(/\n/g, ' ')).toBe(long)
+  })
+})
+
+describe('human tier across fragments (review 2026-12-17)', () => {
+  const f = (text: string, human?: 'true' | 'false' | 'unknown'): Fragment => ({ text, ts: 't', verification: 'verified', ...(human ? { human } : {}) })
+  test('worst wins: one unattested fragment downgrades the whole utterance', () => {
+    expect(join([f('a', 'true'), f('b', 'unknown')]).human).toBe('unknown')
+    expect(join([f('a', 'true'), f('b', 'false')]).human).toBe('false')
+    expect(join([f('a', 'unknown'), f('b', 'true')]).human).toBe('unknown')
+    expect(join([f('a', 'true'), f('b', 'true')]).human).toBe('true')
+    expect(worstHuman('false', 'unknown')).toBe('unknown')
+  })
+  test('refs come back for every fragment that carried one', () => {
+    const j = join([{ ...f('a'), ref: 1 }, f('b'), { ...f('c'), ref: 3 }])
+    expect(j.refs).toEqual([1, 3])
   })
 })

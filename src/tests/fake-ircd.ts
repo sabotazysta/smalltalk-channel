@@ -123,6 +123,8 @@ export class FakeIrcd {
 
 export type Plugin = {
   proc: ChildProcess
+  /** The plugin's HOME (temp dir) — state files live under it. */
+  home: string
   notes: any[]
   err: () => string
   call: (name: string, args?: Record<string, unknown>) => Promise<any>
@@ -164,7 +166,7 @@ export function startPlugin(port: number, nick: string, extra: Record<string, st
   })
   void rpc('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 't', version: '0' } })
   return {
-    proc, notes, err: () => errBuf,
+    proc, home, notes, err: () => errBuf,
     call: (name, args = {}) => rpc('tools/call', { name, arguments: args }),
     stop: () => new Promise<void>((r) => { proc.on('close', () => r()); proc.kill('SIGTERM'); setTimeout(r, 2000) }),
   }

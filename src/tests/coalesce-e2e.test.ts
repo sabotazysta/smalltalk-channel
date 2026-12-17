@@ -5,6 +5,8 @@
 // Run: bun test src/tests/coalesce-e2e.test.ts
 import { test, expect, describe, afterEach } from 'bun:test'
 import { FakeIrcd, startPlugin, sleep, type Plugin } from './fake-ircd'
+import { existsSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
 
 let ircd: FakeIrcd | null = null
 let plugin: Plugin | null = null
@@ -21,6 +23,18 @@ async function boot(extra: Record<string, string> = {}) {
 }
 
 const H = ':jedrzej!u@h'
+
+/** The DM replay state the plugin persisted (one server+account entry), or null when none yet. */
+function dmState(p: Plugin): { lastTs: string; delivered: string[] } | null {
+  const f = join(p.home, '.claude', 'channels', 'smalltalk', 'dm-replay.json')
+  if (!existsSync(f)) return null
+  const all = JSON.parse(readFileSync(f, 'utf8'))
+  const vals = Object.values(all) as any[]
+  return vals.length ? vals[0] : null
+}
+/** A DM fragment with server-time + msgid tags, like ergo sends them. */
+const dmLine = (msgid: string, time: string, text: string, extraTags = '') =>
+  `@time=${time};msgid=${msgid}${extraTags} ${H} PRIVMSG chilli :${text}`
 const dms = (p: Plugin) => p.notes.filter((n) => n.meta?.channel === 'dm')
 
 describe('incoming coalescing (server.ts wiring)', () => {
@@ -81,5 +95,77 @@ describe('incoming coalescing (server.ts wiring)', () => {
     const { plugin } = await boot()
     const r = await plugin.call('status')
     expect(String(r?.result?.content?.[0]?.text)).toContain('coalesce: window 400 ms')
+  }, 20000)
+
+  // DM replay guarantee (review 2026-12-17): a fragment counts as delivered only once the
+  // notification went out — not when it entered the coalesce buffer.
+  test('bridge closes (stdin EOF) with fragments still buffered ⇒ DM state NOT advanced past them', async () => {
+    const { ircd, plugin } = await boot()
+    await sleep(200)  // first-run state written at registration
+    const before = dmState(plugin)
+    const t = new Date(Date.now() + 1000).toISOString()
+    ircd.send(dmLine('eof-1', t, '[1/2] zostaje w buforze'))
+    await sleep(100)  // inside the 400 ms window, series incomplete
+    const exited = new Promise<void>((r) => plugin.proc.on('close', () => r()))
+    plugin.proc.stdin!.end()  // a normal Claude restart: MCP client gone
+    await Promise.race([exited, sleep(3000)])
+    const after = dmState(plugin)
+    // the state file exists (first run recorded at registration), so the checks below aren't vacuous
+    expect(before).not.toBeNull()
+    expect(after).not.toBeNull()
+    expect(after!.delivered).not.toContain('id:eof-1')
+    expect(Date.parse(after!.lastTs)).toBeLessThan(Date.parse(t))
+    expect(after!.lastTs).toBe(before!.lastTs)
+  }, 20000)
+
+  test('normal flush ⇒ every fragment recorded, and only AFTER the notification', async () => {
+    const { ircd, plugin } = await boot()
+    await sleep(200)
+    const t1 = new Date(Date.now() + 1000).toISOString()
+    const t2 = new Date(Date.now() + 2000).toISOString()
+    ircd.send(dmLine('ok-1', t1, '[1/2] raz'))
+    await sleep(150)  // buffered, not delivered yet
+    expect(dms(plugin).length).toBe(0)
+    expect(dmState(plugin)?.delivered ?? []).not.toContain('id:ok-1')
+    ircd.send(dmLine('ok-2', t2, '[2/2] dwa'))  // complete series ⇒ immediate flush
+    await sleep(600)
+    expect(dms(plugin).length).toBe(1)
+    const st = dmState(plugin)!
+    expect(st.delivered).toContain('id:ok-1')
+    expect(st.delivered).toContain('id:ok-2')
+    expect(st.lastTs).toBe(t2)
+  }, 20000)
+
+  test('a fragment already delivered (same msgid) is still dropped — live repeat and in-buffer repeat', async () => {
+    const { ircd, plugin } = await boot()
+    await sleep(200)
+    const t = new Date(Date.now() + 1000).toISOString()
+    ircd.send(dmLine('dup-1', t, 'jedna wiadomosc'))
+    ircd.send(dmLine('dup-1', t, 'jedna wiadomosc'))  // repeated while still in the buffer
+    await sleep(1000)
+    expect(dms(plugin).length).toBe(1)
+    expect(dms(plugin)[0].meta?.parts).toBeUndefined()
+    ircd.send(dmLine('dup-1', t, 'jedna wiadomosc'))  // repeated after delivery
+    await sleep(1000)
+    expect(dms(plugin).length).toBe(1)
+  }, 20000)
+
+  test('invalid SMALLTALK_COALESCE_MS: loud warning on stderr, default window used', async () => {
+    const { plugin } = await boot({ SMALLTALK_COALESCE_MS: 'abc' })
+    expect(plugin.err()).toContain('invalid SMALLTALK_COALESCE_MS')
+    const r = await plugin.call('status')
+    expect(String(r?.result?.content?.[0]?.text)).toContain('coalesce: window 400 ms')
+  }, 20000)
+
+  test('coalesced fragments take the WORST human tier, not the first fragment\'s', async () => {
+    const { ircd, plugin } = await boot()
+    await sleep(200)
+    const t = new Date(Date.now() + 1000).toISOString()
+    ircd.send(dmLine('h-1', t, '[1/2] od czlowieka', ';account=jedrzej'))
+    ircd.send(dmLine('h-2', t, '[2/2] bez konta'))
+    await sleep(800)
+    const got = dms(plugin)
+    expect(got.length).toBe(1)
+    expect(got[0].meta?.human).toBe('unknown')
   }, 20000)
 })

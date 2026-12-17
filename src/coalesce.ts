@@ -66,8 +66,12 @@
 //     u odbiorcy fantomowe lamania linii. Dotkliwosc niska, INTEGRALNOSC NIENARUSZONA:
 //     tresc sie nie zmienia, zmienia sie tylko jej lamanie. Filtrowanie kosztowaloby wiecej
 //     (i lamaloby cytowanie tego glifu) niz jest warte.
-//  3. Restart/pad mostka z niepustym buforem: SIGTERM/SIGINT robi `flushAll`, ale SIGKILL
-//     i crash traca do jednego okna tresci, po cichu. Nowa (mala) klasa straty.
+//  3. Restart/pad mostka z niepustym buforem: tresc z bufora moze nie dotrzec do odbiorcy
+//     (SIGKILL/crash: bufor ginie; stdin EOF, czyli zwykly restart Claude: `flushAll` pisze
+//     do martwego transportu). DM-y NIE gina jednak po cichu: fragment jest oznaczany jako
+//     doreczony w stanie DM replay (`markDelivered`) dopiero PO przekazaniu sklejonej
+//     notyfikacji do zywego transportu (server.ts), wiec replay po restarcie doreczy je
+//     ponownie. Kanaly nie maja replayu — tam strata do jednego okna zostaje.
 //  4. Sierota po przeplocie: gdy dwie nalozone serie rozjada sie tak, ze druga polowka
 //     przyjdzie juz PO flushu, zglosi „brakuje czesci 1 z 2" — mimo ze czesc 1 innej serii
 //     dotarla wczesniej. Ostrzezenie jest wtedy prawdziwe Z PUNKTU WIDZENIA ODBIORCY
@@ -79,6 +83,7 @@
 //     duzy efekt porzadkujacy: znika i ograniczenie 4, i cala kategoria `conflicting`.
 
 import { parseChunkMarker, unpackWireLines } from './format'
+import type { HumanFlag } from './human'
 
 export type VerificationStatus = 'verified' | 'stranger' | 'unverified' | 'verification_failed'
 
@@ -96,10 +101,23 @@ export function worstVerification(a: VerificationStatus, b: VerificationStatus):
   return VERIFICATION_RANK[a] >= VERIFICATION_RANK[b] ? a : b
 }
 
+// Ta sama zasada dla klasyfikacji „czlowiek": wypowiedz jest atestowana jako ludzka tylko,
+// gdy KAZDY fragment byl. Fragment bez atestacji (`unknown`) albo z kontem nie-ludzkim
+// (`false`) obniza calosc — pierwszy fragment nie moze podniesc priorytetu reszty.
+const HUMAN_RANK: Record<HumanFlag, number> = { unknown: 2, false: 1, true: 0 }
+
+export function worstHuman(a: HumanFlag, b: HumanFlag): HumanFlag {
+  return HUMAN_RANK[a] >= HUMAN_RANK[b] ? a : b
+}
+
 export type Fragment = {
   text: string
   ts: string
   verification: VerificationStatus
+  /** Klasyfikacja nadawcy tego fragmentu (konto serwera vs lista ludzi). */
+  human?: HumanFlag
+  /** Nieprzezroczysty dodatek wolajacego (np. rekord DM do oznaczenia PO doreczeniu) — wraca w `Joined.refs`. */
+  ref?: unknown
 }
 
 /**
@@ -118,6 +136,10 @@ export type Joined = {
   ts: string
   /** Najgorszy status weryfikacji sposrod fragmentow. */
   verification: VerificationStatus
+  /** Najgorsza klasyfikacja „czlowiek" sposrod fragmentow, ktore ja niosa (undefined = zaden nie niosl). */
+  human?: HumanFlag
+  /** `ref` kazdego fragmentu, ktory go mial, w kolejnosci przyjscia. */
+  refs: unknown[]
   /** true = kolejnosc odtworzona ze znacznikow [k/n]; false = kolejnosc PRZYJSCIA, niegwarantowana. */
   ordered: boolean
   /** Dlaczego kolejnosc jest (nie)pewna — rozroznia „nie bylo znacznikow" od „znaczniki sie kloca". */
@@ -324,6 +346,9 @@ function isCompleteSeries(frags: Fragment[]): boolean {
 export function join(frags: Fragment[]): Joined {
   const ts = frags[0]!.ts
   const verification = frags.map(f => f.verification).reduce(worstVerification, 'verified' as VerificationStatus)
+  const humans = frags.map(f => f.human).filter((h): h is HumanFlag => h !== undefined)
+  const human = humans.length > 0 ? humans.reduce(worstHuman) : undefined
+  const refs = frags.filter(f => f.ref !== undefined).map(f => f.ref)
 
   const a = analyzeSeries(frags)
 
@@ -357,6 +382,8 @@ export function join(frags: Fragment[]): Joined {
     parts: frags.length,
     ts,
     verification,
+    ...(human !== undefined ? { human } : {}),
+    refs,
     ordered,
     orderReason,
     missing,
