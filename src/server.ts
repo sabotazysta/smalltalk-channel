@@ -1008,6 +1008,11 @@ async function replayMissedDms(conn: Connection): Promise<void> {
     // e.g. TARGETS unsupported/timed out: nothing delivered, state untouched, next reconnect retries
     process.stderr.write(`smalltalk: WARNING DM replay failed: ${e instanceof Error ? e.message : e}\n`)
     logConnEvent(`DM_REPLAY_FAILED nick=${conn.config.nick} host=${conn.config.host}:${conn.config.port} error=${JSON.stringify(String(e))}`)
+    // The pass never reached its final save, but live deliveries during it may have moved the
+    // in-memory lastTs forward — and that value is the next pass's starting point. Pull it back
+    // to this pass's snapshot so DMs the aborted pass never fetched are fetched next time.
+    const since = st.dmReplaySince
+    if (st.dm && since !== undefined && Date.parse(st.dm.lastTs) > Date.parse(since)) st.dm.lastTs = since
   } finally {
     st.dmReplayRunning = false
     st.dmReplaySince = undefined
