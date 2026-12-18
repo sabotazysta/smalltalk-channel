@@ -124,7 +124,9 @@ async function main() {
   bot.send('PRIVMSG #general :bot line in general')
   // groups: agent lines throttled (first line in a channel goes out at once, normal), human lines high
   bot.send(`PRIVMSG ${HGRP} :bot line in a human group`)
-  await sleep(300)
+  // > the coalesce window (400 ms): two lines from one nick to one target inside it are ONE
+  // utterance by design, and the mention in the second would make the joined message high
+  await sleep(1000)
   bot.send(`PRIVMSG ${HGRP} :hagent: bot mentions the agent`)
   human.send(`PRIVMSG ${HGRP} :human line in a human group`)
   bot.send(`PRIVMSG ${BGRP} :bot line in a bot group`)

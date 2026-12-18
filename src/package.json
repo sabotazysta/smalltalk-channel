@@ -21,7 +21,8 @@
     "outgoing.ts",
     "human.ts",
     "send-ack.ts",
-    "send-parts.ts"
+    "send-parts.ts",
+    "coalesce.ts"
   ],
   "keywords": [
     "claude",

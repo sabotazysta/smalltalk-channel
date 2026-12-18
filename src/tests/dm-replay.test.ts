@@ -5,6 +5,7 @@ import { tmpdir } from 'os'
 import { join } from 'path'
 import {
   loadDmState, saveDmState, markDelivered, planReplay, runDmReplay, summaryNotice, acquireLock, releaseLock,
+  clampToInFlight, holdInFlight, dedupKey, type InFlight,
   DM_REPLAY_MAX_AGE_MS, DM_REPLAY_FETCH_LIMIT, DM_REPLAY_TARGET_PAGE, REPLAY_MARKER, type DmState, type DmMessage,
 } from '../dm-replay'
 
@@ -256,5 +257,85 @@ describe('single-writer lock', () => {
     expect(existsSync(lock)).toBe(true)
     releaseLock(lock, '200 9 boot')
     expect(existsSync(lock)).toBe(false)
+  })
+})
+
+// Live DMs still in the coalesce buffer (review 2026-12-17, feat/coalesce-incoming).
+describe('in-flight live DMs', () => {
+  test('clampToInFlight keeps the watermark strictly below the earliest DM in flight', () => {
+    const st: DmState = { lastTs: iso(1_000), delivered: [] }
+    clampToInFlight(st, new Map([['id:b2', NOW - 5_000], ['id:b1', NOW - 8_000], ['id:bad', NaN]]))
+    expect(st.lastTs).toBe(new Date(NOW - 8_000 - 1).toISOString())
+    const below: DmState = { lastTs: iso(20_000), delivered: [] }
+    clampToInFlight(below, new Map([['id:b1', NOW - 8_000]]))
+    expect(below.lastTs).toBe(iso(20_000))  // already below: untouched
+    clampToInFlight(below, new Map())
+    expect(below.lastTs).toBe(iso(20_000))
+  })
+
+  test('replay skips a DM still in the live buffer: not delivered, not marked, watermark below it', async () => {
+    const buffered = msg('bob', 'still in the live buffer', 30_000, 'live1')
+    const missed = msg('amy', 'missed while away', 20_000, 'a1')
+    const state: DmState = { lastTs: iso(60_000), delivered: [] }
+    const inFlight: InFlight = new Map([[dedupKey(buffered), Date.parse(buffered.ts)]])
+    const { deps, out } = harness(state, { bob: [buffered], amy: [missed] })
+    // the server.ts wiring: skip what is in flight, clamp before saving
+    const save = deps.save
+    const wired = { ...deps, skip: (m: DmMessage) => inFlight.has(dedupKey(m)), save: (s: DmState) => { clampToInFlight(s, inFlight); save(s) } }
+    await runDmReplay(wired)
+    expect(out.delivered.map((m) => m.text)).toEqual(['missed while away'])
+    const saved = out.saved[out.saved.length - 1]
+    expect(saved.delivered).not.toContain('id:live1')
+    expect(Date.parse(saved.lastTs)).toBeLessThan(Date.parse(buffered.ts))
+  })
+
+  test('a skipped in-flight DM whose live flush FAILS mid-pass stays above the saved watermark (review 27cd0eb)', async () => {
+    const buffered = msg('bob', 'in the live buffer', 30_000, 'live1')
+    const other = msg('amy', 'missed while away', 20_000, 'a1')
+    const state: DmState = { lastTs: iso(60_000), delivered: [] }
+    const inFlight: InFlight = new Map([[dedupKey(buffered), Date.parse(buffered.ts)]])
+    const failed: InFlight = new Map()
+    const { deps, out } = harness(state, { bob: [buffered], amy: [other] })
+    const save = deps.save
+    const wired = {
+      ...deps,
+      skip: (m: DmMessage) => inFlight.has(dedupKey(m)),
+      // while replay delivers amy's DM, bob's live flush fails: recorded failed, leaves in-flight
+      deliver: async (m: DmMessage) => {
+        out.delivered.push(m)
+        failed.set(dedupKey(buffered), Date.parse(buffered.ts)); inFlight.delete(dedupKey(buffered))
+      },
+      save: (s: DmState) => { clampToInFlight(s, inFlight, failed, NOW); save(s) },  // saveDmStateFor
+    }
+    await runDmReplay(wired)
+    const saved = out.saved[out.saved.length - 1]
+    expect(saved.delivered).not.toContain('id:live1')
+    expect(Date.parse(saved.lastTs)).toBeLessThan(Date.parse(buffered.ts))
+  })
+
+  test('replay marks a DM delivered only after its notification went out', async () => {
+    const m = msg('amy', 'x', 20_000, 'a1')
+    const state: DmState = { lastTs: iso(60_000), delivered: [] }
+    const { deps } = harness(state, { amy: [m] })
+    let markedDuring: boolean | null = null
+    await runDmReplay({ ...deps, deliver: async () => { markedDuring = state.delivered.includes('id:a1') } })
+    expect(markedDuring).toBe(false)
+    expect(state.delivered).toContain('id:a1')
+  })
+
+  test('a failed DM older than the replay age cutoff no longer pins the watermark', () => {
+    const st: DmState = { lastTs: iso(1_000), delivered: [] }
+    clampToInFlight(st, new Map(), new Map([['id:old', NOW - 25 * 3_600_000]]), NOW)
+    expect(st.lastTs).toBe(iso(1_000))
+    clampToInFlight(st, new Map(), new Map([['id:new', NOW - 5_000]]), NOW)
+    expect(st.lastTs).toBe(new Date(NOW - 5_001).toISOString())
+  })
+
+  test('holdInFlight releases the key when the handoff throws, keeps it on success', async () => {
+    const inFlight: InFlight = new Map()
+    await expect(holdInFlight(inFlight, 'id:x', iso(0), async () => { throw new Error('classify failed') })).rejects.toThrow('classify failed')
+    expect(inFlight.has('id:x')).toBe(false)
+    await holdInFlight(inFlight, 'id:y', iso(0), async () => {})
+    expect(inFlight.get('id:y')).toBe(NOW)
   })
 })

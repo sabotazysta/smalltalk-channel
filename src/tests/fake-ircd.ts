@@ -20,7 +20,12 @@ export class FakeIrcd {
   chans = new Map<string, Chan>() // lowercased name -> state; the client is a member iff its nick is in members
   echoJoin = true                 // false: the client's JOIN is applied but never echoed (no JOIN line at all)
   capLs = 'sasl server-time message-tags batch account-tag'  // advertised in CAP LS
+  /** DMs to the client kept as server history: answered to CHATHISTORY TARGETS / LATEST. */
+  history: Array<{ nick: string; ts: string; msgid: string; text: string; tags?: string }> = []
+  /** Awaited before a CHATHISTORY query is answered (gets the query line minus the command). */
+  beforeHistory: ((query: string) => void | Promise<void>) | null = null
   private buf = ''
+  private batchSeq = 0
 
   constructor(public forcedNick: string) {
     this.server = net.createServer((s) => this.accept(s))
@@ -110,6 +115,7 @@ export class FakeIrcd {
         }
         break
       case 'NAMES': this.names(arg); break
+      case 'CHATHISTORY': void this.chathistory(rest); break
       case 'WHOIS': {
         const mine = [...this.chans.entries()].filter(([, c]) => c.members.includes(me)).map(([n]) => n)
         this.send(`:fake 311 ${me} ${me} u fake * :real`)
@@ -119,10 +125,36 @@ export class FakeIrcd {
       }
     }
   }
+
+  private async chathistory(rest: string[]) {
+    // Minimal ergo-like answers for DMs: TARGETS timestamp=<a> timestamp=<b> <limit> (correspondents
+    // active after a, oldest-active first) and LATEST <nick> timestamp=<since> <limit> (newest after since).
+    await this.beforeHistory?.(rest.join(' '))
+    const at = (a = '') => Date.parse(a.replace(/^timestamp=/, ''))
+    const byTs = (a: { ts: string }, b: { ts: string }) => Date.parse(a.ts) - Date.parse(b.ts)
+    const id = `h${++this.batchSeq}`
+    const sub = (rest[0] ?? '').toUpperCase()
+    if (sub === 'TARGETS') {
+      const latest = new Map<string, string>()
+      for (const m of [...this.history].sort(byTs)) if (at(m.ts) > at(rest[1])) latest.set(m.nick, m.ts)
+      const rows = [...latest].sort((a, b) => Date.parse(a[1]) - Date.parse(b[1])).slice(0, Number(rest[3]))
+      this.send(`:fake BATCH +${id} draft/chathistory-targets`)
+      for (const [n, t] of rows) this.send(`@batch=${id} :fake CHATHISTORY TARGETS ${n} ${t}`)
+      this.send(`:fake BATCH -${id}`)
+    } else if (sub === 'LATEST') {
+      const nick = (rest[1] ?? '').toLowerCase()
+      const rows = this.history.filter((m) => m.nick.toLowerCase() === nick && at(m.ts) > at(rest[2])).sort(byTs).slice(-Number(rest[3]))
+      this.send(`:fake BATCH +${id} chathistory ${rest[1]}`)
+      for (const m of rows) this.send(`@batch=${id};time=${m.ts};msgid=${m.msgid}${m.tags ? ';' + m.tags : ''} :${m.nick}!u@h PRIVMSG ${this.forcedNick} :${m.text}`)
+      this.send(`:fake BATCH -${id}`)
+    }
+  }
 }
 
 export type Plugin = {
   proc: ChildProcess
+  /** The plugin's HOME (temp dir) — state files live under it. */
+  home: string
   notes: any[]
   err: () => string
   call: (name: string, args?: Record<string, unknown>) => Promise<any>
@@ -131,7 +163,7 @@ export type Plugin = {
 
 /** The real plugin (server.ts) over MCP stdio, HOME in a temp dir, collecting channel notifications. */
 export function startPlugin(port: number, nick: string, extra: Record<string, string> = {}): Plugin {
-  const home = mkdtempSync(join(tmpdir(), 'stc-joins-'))
+  const home = extra.HOME ?? mkdtempSync(join(tmpdir(), 'stc-joins-'))  // extra.HOME: reuse (a restart)
   const proc = spawn('bun', ['run', join(import.meta.dir, '..', 'server.ts')], {
     env: {
       PATH: process.env.PATH ?? '', HOME: home,
@@ -164,7 +196,7 @@ export function startPlugin(port: number, nick: string, extra: Record<string, st
   })
   void rpc('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 't', version: '0' } })
   return {
-    proc, notes, err: () => errBuf,
+    proc, home, notes, err: () => errBuf,
     call: (name, args = {}) => rpc('tools/call', { name, arguments: args }),
     stop: () => new Promise<void>((r) => { proc.on('close', () => r()); proc.kill('SIGTERM'); setTimeout(r, 2000) }),
   }
