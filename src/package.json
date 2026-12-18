@@ -18,7 +18,10 @@
     "typing.ts",
     "format.ts",
     "multiline.ts",
-    "outgoing.ts"
+    "outgoing.ts",
+    "human.ts",
+    "send-ack.ts",
+    "send-parts.ts"
   ],
   "keywords": [
     "claude",
