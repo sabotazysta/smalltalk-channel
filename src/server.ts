@@ -309,6 +309,7 @@ type ConnState = {
   dmReplayAgain: boolean
   dmReplaySince: string | undefined  // state.lastTs snapshot taken at REGISTERED
   dmInFlight: InFlight  // live DM fragments accepted but not yet delivered: dedup key -> server-time ms
+  dmFailed: InFlight  // DMs whose notification failed (not marked): the watermark stays below them until delivered
 }
 
 const connStates = new Map<string, ConnState>()
@@ -351,6 +352,7 @@ function getState(host: string, port: number): ConnState {
       dmReplayAgain: false,
       dmReplaySince: undefined,
       dmInFlight: new Map(),
+      dmFailed: new Map(),
     }
     connStates.set(key, s)
   }
@@ -615,21 +617,25 @@ async function handleMessage(conn: Connection, event: {
 async function deliverDm(conn: Connection, m: DmMessage, target: string, inc: Incoming): Promise<void> {
   const st = getState(conn.config.host, conn.config.port)
   const recs = inc.refs as Array<{ ts: string; nick: string; text: string; msgid?: string }>
+  let ok = false
   try {
     await emitDm(conn, m, target, false, inc.cls, inc.parts)
-    if (clientGone) return
-    for (const r of recs) st.dmInFlight.delete(dedupKey(r))
-    const dmState = dmStateFor(conn)
-    let changed = false
-    for (const r of recs) changed = markDelivered(dmState, r) || changed
-    // another sender's DM may still be buffered with an older ts: the watermark stays below it
-    clampToInFlight(dmState, st.dmInFlight)
-    if (changed) saveDmStateFor(conn, dmState)
+    ok = !clientGone
   } catch (e) {
     process.stderr.write(`smalltalk: WARNING DM notification failed, not marked delivered (replay will retry): ${e instanceof Error ? e.message : e}\n`)
   } finally {
-    for (const r of recs) st.dmInFlight.delete(dedupKey(r))
+    // failed ⇒ recorded BEFORE leaving dmInFlight: no save can see it in neither (saveDmStateFor)
+    for (const r of recs) {
+      if (ok) st.dmFailed.delete(dedupKey(r))
+      else st.dmFailed.set(dedupKey(r), Date.parse(r.ts))
+      st.dmInFlight.delete(dedupKey(r))
+    }
   }
+  if (!ok) return
+  const dmState = dmStateFor(conn)
+  let changed = false
+  for (const r of recs) changed = markDelivered(dmState, r) || changed
+  if (changed) saveDmStateFor(conn, dmState)
 }
 
 function routeChannel(conn: Connection, channel: string, nick: string, m: Incoming) {
@@ -831,8 +837,16 @@ function dmStateFor(conn: Connection): DmState {
   return st.dm
 }
 
+/**
+ * The ONLY writer of the DM state file. Every write keeps lastTs below each DM in flight (live in
+ * the coalesce buffer, or a replayed one being emitted) and each failed one — whoever moved lastTs
+ * (a live mark, a replay pass). Nothing is written once the MCP client is gone (marks from then on
+ * describe notifications nobody received) or once the lock was released at shutdown.
+ */
 function saveDmStateFor(conn: Connection, state: DmState): void {
-  if (!dmLockHeld) return  // another process owns the file (see holdDmLock)
+  if (!dmLockHeld || dmLockReleased || clientGone) return  // another process owns the file (see holdDmLock)
+  const st = getState(conn.config.host, conn.config.port)
+  clampToInFlight(state, st.dmInFlight, st.dmFailed)
   try {
     saveDmState(DM_STATE_FILE, dmStateKey(conn), state)
   } catch (e) {
@@ -895,7 +909,11 @@ function chathistoryLatest(conn: Connection, nick: string, since: string, limit:
 // One writer of the DM state per HOME: see acquireLock in dm-replay.ts. Re-tried on every
 // registration, so a holder that died hands over at our next reconnect.
 let dmLockHeld = false
+// Set for good when shutdown releases the lock: no write and no re-acquire after that (a reconnect
+// or a late delivery would otherwise write a file the next process may already own).
+let dmLockReleased = false
 function holdDmLock(): boolean {
+  if (dmLockReleased) return false
   if (dmLockHeld) return true
   try {
     dmLockHeld = acquireLock(DM_LOCK_FILE)
@@ -930,7 +948,9 @@ async function replayMissedDms(conn: Connection): Promise<void> {
       st.dm = null
     }
   }
-  // Snapshot synchronously at REGISTERED, before any live DM of this session can move lastTs.
+  // Snapshot synchronously at REGISTERED, before any live DM of this session can move lastTs
+  // (and below anything in flight or failed).
+  if (st.dm) clampToInFlight(st.dm, st.dmInFlight, st.dmFailed)
   st.dmReplaySince = st.dm?.lastTs
   st.dmReplayRunning = true
   try {
@@ -947,12 +967,26 @@ async function replayMissedDms(conn: Connection): Promise<void> {
         fetchLatest: (n, since, limit) => chathistoryLatest(conn, n, since, limit),
         // a live fragment still in the coalesce buffer is delivered by its flush, not twice
         skip: (m) => st.dmInFlight.has(dedupKey(m)),
-        deliver: (m) => emitDm(conn, m, currentNick(conn), true),
+        // in flight while emitted (a live mark+save meanwhile can't move the persisted watermark
+        // past it); a failure is recorded like a live one
+        deliver: async (m) => {
+          const k = dedupKey(m)
+          st.dmInFlight.set(k, Date.parse(m.ts))
+          let ok = false
+          try {
+            await emitDm(conn, m, currentNick(conn), true)
+            ok = !clientGone
+          } finally {
+            if (ok) st.dmFailed.delete(k)
+            else st.dmFailed.set(k, Date.parse(m.ts))
+            st.dmInFlight.delete(k)
+          }
+        },
         notice: (text) => emitHighPriority({
           content: `${serverPrefix(conn)}${text}`, channel: 'dm', nick: '*', ts: new Date().toISOString(),
           mention: false, source: host, human: 'unknown', replayed: true,
         }),
-        save: (s) => { clampToInFlight(s, st.dmInFlight); st.dm = s; saveDmStateFor(conn, s) },
+        save: (s) => { st.dm = s; saveDmStateFor(conn, s) },
         log: (line) => process.stderr.write(`smalltalk: [${host}] DM replay: ${line}\n`),
       })
       logConnEvent(
@@ -1996,6 +2030,7 @@ function shutdown(signal: string) {
   // The lock goes once the flushed deliveries have recorded their DM state (bounded wait), and no
   // write after it: the next process may already own the file.
   void Promise.race([Promise.allSettled([...deliveries]), new Promise((r) => setTimeout(r, 300))]).then(() => {
+    dmLockReleased = true
     if (dmLockHeld) releaseLock(DM_LOCK_FILE)
     dmLockHeld = false
   })

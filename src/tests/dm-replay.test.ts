@@ -289,6 +289,48 @@ describe('in-flight live DMs', () => {
     expect(Date.parse(saved.lastTs)).toBeLessThan(Date.parse(buffered.ts))
   })
 
+  test('a skipped in-flight DM whose live flush FAILS mid-pass stays above the saved watermark (review 27cd0eb)', async () => {
+    const buffered = msg('bob', 'in the live buffer', 30_000, 'live1')
+    const other = msg('amy', 'missed while away', 20_000, 'a1')
+    const state: DmState = { lastTs: iso(60_000), delivered: [] }
+    const inFlight: InFlight = new Map([[dedupKey(buffered), Date.parse(buffered.ts)]])
+    const failed: InFlight = new Map()
+    const { deps, out } = harness(state, { bob: [buffered], amy: [other] })
+    const save = deps.save
+    const wired = {
+      ...deps,
+      skip: (m: DmMessage) => inFlight.has(dedupKey(m)),
+      // while replay delivers amy's DM, bob's live flush fails: recorded failed, leaves in-flight
+      deliver: async (m: DmMessage) => {
+        out.delivered.push(m)
+        failed.set(dedupKey(buffered), Date.parse(buffered.ts)); inFlight.delete(dedupKey(buffered))
+      },
+      save: (s: DmState) => { clampToInFlight(s, inFlight, failed, NOW); save(s) },  // saveDmStateFor
+    }
+    await runDmReplay(wired)
+    const saved = out.saved[out.saved.length - 1]
+    expect(saved.delivered).not.toContain('id:live1')
+    expect(Date.parse(saved.lastTs)).toBeLessThan(Date.parse(buffered.ts))
+  })
+
+  test('replay marks a DM delivered only after its notification went out', async () => {
+    const m = msg('amy', 'x', 20_000, 'a1')
+    const state: DmState = { lastTs: iso(60_000), delivered: [] }
+    const { deps } = harness(state, { amy: [m] })
+    let markedDuring: boolean | null = null
+    await runDmReplay({ ...deps, deliver: async () => { markedDuring = state.delivered.includes('id:a1') } })
+    expect(markedDuring).toBe(false)
+    expect(state.delivered).toContain('id:a1')
+  })
+
+  test('a failed DM older than the replay age cutoff no longer pins the watermark', () => {
+    const st: DmState = { lastTs: iso(1_000), delivered: [] }
+    clampToInFlight(st, new Map(), new Map([['id:old', NOW - 25 * 3_600_000]]), NOW)
+    expect(st.lastTs).toBe(iso(1_000))
+    clampToInFlight(st, new Map(), new Map([['id:new', NOW - 5_000]]), NOW)
+    expect(st.lastTs).toBe(new Date(NOW - 5_001).toISOString())
+  })
+
   test('holdInFlight releases the key when the handoff throws, keeps it on success', async () => {
     const inFlight: InFlight = new Map()
     await expect(holdInFlight(inFlight, 'id:x', iso(0), async () => { throw new Error('classify failed') })).rejects.toThrow('classify failed')

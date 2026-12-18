@@ -96,12 +96,16 @@ export function isDelivered(state: DmState, m: { ts: string; nick: string; text:
 export type InFlight = Map<string, number>
 
 /**
- * Keep the replay watermark strictly below every DM still in flight: lastTs = earliest - 1 ms when
- * it got there or past it (a lower watermark only costs re-fetches, which msgid dedup drops).
+ * Keep the replay watermark strictly below every DM not yet delivered that we know of: lastTs =
+ * earliest - 1 ms when it got there or past it (a lower watermark only costs re-fetches, which msgid
+ * dedup drops). `failed` = DMs whose notification failed (the replay after the next (re)connect
+ * delivers them); entries older than the replay age cutoff are ignored — replay would only announce
+ * them, and pinning the watermark on them would announce them on every reconnect.
  */
-export function clampToInFlight(state: DmState, inFlight: InFlight): void {
+export function clampToInFlight(state: DmState, inFlight: InFlight, failed?: InFlight, nowMs = Date.now()): void {
   let earliest = Infinity
   for (const t of inFlight.values()) if (Number.isFinite(t) && t < earliest) earliest = t
+  for (const t of failed?.values() ?? []) if (Number.isFinite(t) && t < earliest && t >= nowMs - DM_REPLAY_MAX_AGE_MS) earliest = t
   if (earliest === Infinity) return
   if (Date.parse(state.lastTs) >= earliest) state.lastTs = new Date(earliest - 1).toISOString()
 }
@@ -334,8 +338,11 @@ export async function runDmReplay(d: ReplayDeps): Promise<{ delivered: number; s
     // still in the live coalesce buffer: the live flush delivers (and marks) it — not marked here,
     // so a flush lost to a restart is replayed next time
     if (d.skip?.(m)) continue
-    if (!markDelivered(state, m)) continue  // a live delivery got there first
+    if (isDelivered(state, m)) continue  // a live delivery got there first
+    // marked only AFTER the notification went out: a mark taken before it could be persisted by a
+    // concurrent live save while this delivery is still pending (and then fails)
     await d.deliver(m)
+    markDelivered(state, m)
   }
   // lastTs moves to the newest message FETCHED: with LATEST nothing newer than that went unfetched.
   // Older surplus (over the cap, or a full LATEST page) is announced in the notice — that is its
