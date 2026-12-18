@@ -102,3 +102,63 @@ test('replay skips a buffered live DM whose flush then fails (stdin EOF) ⇒ it 
   await until(() => p3.notes.some((n) => n.meta?.replayed === 'true' && String(n.content).includes('Z podpisana')), 5000, 'Z replayed')
   expect(p3.notes.some((n) => String(n.content).includes('C dwa'))).toBe(false)  // C was delivered: not again
 }, 60000)
+
+// Review 2026-12-18 (199fc11, pre-existing since b33d72f): while a replay pass is still fetching, the
+// DMs it fetched-but-not-emitted (Alice) or not fetched yet (Bob, slow LATEST) are in no in-flight
+// set. A live DM from Carol delivered meanwhile saved lastTs = Carol's ts; a SIGKILL before the
+// replay's final save ⇒ the next start replays only after Carol ⇒ Alice's and Bob's DMs lost.
+test('live save during a replay pass keeps lastTs at the replay snapshot ⇒ SIGKILL mid-replay loses nothing', async () => {
+  ircd = new FakeIrcd('chilli')
+  ircd.capLs += ' draft/chathistory'
+  await ircd.listen()
+  const env = { SMALLTALK_COALESCE_MS: '200' }
+
+  const p1 = startPlugin(ircd.port, 'chilli', env); plugins.push(p1)
+  const home = p1.home
+  await until(() => existsSync(stateFile(home)), 10000, 'first-run state')
+  await p1.stop(); await exited(p1)
+  const seeded = readState(home)
+  const key = Object.keys(seeded)[0]
+  const snapshot = new Date(Date.now() - 60_000).toISOString()
+  seeded[key] = { lastTs: snapshot, delivered: [] }
+  writeFileSync(stateFile(home), JSON.stringify(seeded))
+
+  const tA = new Date(Date.now() - 30_000).toISOString()
+  const tB = new Date(Date.now() - 20_000).toISOString()
+  ircd.history.push(
+    { nick: 'alice', ts: tA, msgid: 'a-1', text: 'Alice przegapiona' },
+    { nick: 'bob', ts: tB, msgid: 'b-1', text: 'Bob przegapiony' },
+  )
+  // Bob's LATEST hangs (well under the 10 s query timeout) until the test lets it go
+  let bobAsked = false
+  let releaseBob!: () => void
+  const bobGate = new Promise<void>((r) => { releaseBob = r })
+  ircd.beforeHistory = async (q) => {
+    if (/^LATEST bob /i.test(q)) { bobAsked = true; await bobGate }
+  }
+
+  const p2 = startPlugin(ircd.port, 'chilli', { ...env, HOME: home }); plugins.push(p2)
+  try {
+    await until(() => bobAsked, 15000, 'replay querying bob')  // Alice fetched, not emitted yet
+    const tC = new Date().toISOString()
+    ircd.history.push({ nick: 'carol', ts: tC, msgid: 'c-1', text: 'Carol na zywo' })
+    ircd.send(`@time=${tC};msgid=c-1 :carol!u@h PRIVMSG chilli :Carol na zywo`)
+    await until(() => readState(home)[key].delivered.includes('id:c-1'), 5000, 'live save of Carol')
+    expect(p2.notes.some((n) => String(n.content).includes('Alice przegapiona'))).toBe(false)  // replay still mid-pass
+    p2.proc.kill('SIGKILL')  // no graceful save
+    await exited(p2)
+  } finally {
+    releaseBob()
+  }
+
+  const after = readState(home)[key]
+  expect(after.delivered).toContain('id:c-1')  // the live save happened: the check below is not vacuous
+  expect(Date.parse(after.lastTs)).toBeLessThanOrEqual(Date.parse(snapshot))
+
+  // restart: Alice and Bob are replayed, Carol is not delivered twice
+  ircd.beforeHistory = null
+  const p3 = startPlugin(ircd.port, 'chilli', { ...env, HOME: home }); plugins.push(p3)
+  await until(() => p3.notes.some((n) => n.meta?.replayed === 'true' && String(n.content).includes('Alice przegapiona')), 15000, 'Alice replayed')
+  await until(() => p3.notes.some((n) => n.meta?.replayed === 'true' && String(n.content).includes('Bob przegapiony')), 5000, 'Bob replayed')
+  expect(p3.notes.some((n) => String(n.content).includes('Carol na zywo'))).toBe(false)
+}, 60000)

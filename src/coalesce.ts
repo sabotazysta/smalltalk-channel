@@ -249,8 +249,8 @@ export class Coalescer {
   }
 
   /** Awaryjne opróżnienie — np. przy zamykaniu mostka, zeby bufor nie zabral tresci ze soba. */
-  flushAll(): void {
-    for (const key of [...this.entries.keys()]) this.flushKey(key)
+  flushAll(prefix = ''): void {
+    for (const key of [...this.entries.keys()]) if (key.startsWith(prefix)) this.flushKey(key)
   }
 
   pending(): number {

@@ -843,12 +843,21 @@ function dmStateFor(conn: Connection): DmState {
  * (a live mark, a replay pass). Nothing is written once the MCP client is gone (marks from then on
  * describe notifications nobody received) or once the lock was released at shutdown.
  */
-function saveDmStateFor(conn: Connection, state: DmState): void {
+function saveDmStateFor(conn: Connection, state: DmState, replayFinal = false): void {
   if (!dmLockHeld || dmLockReleased || clientGone) return  // another process owns the file (see holdDmLock)
   const st = getState(conn.config.host, conn.config.port)
   clampToInFlight(state, st.dmInFlight, st.dmFailed)
+  // While a replay pass runs, DMs it has not fetched or emitted yet are in no in-flight set: only
+  // its own final save may persist past its resume point. Any other save (a live delivery) keeps
+  // the persisted lastTs at the snapshot, so a kill before that final save replays them again.
+  // The in-memory state keeps its lastTs; only the written copy is held back.
+  let out = state
+  const since = st.dmReplaySince
+  if (st.dmReplayRunning && !replayFinal && since !== undefined && Date.parse(state.lastTs) > Date.parse(since)) {
+    out = { ...state, lastTs: since }
+  }
   try {
-    saveDmState(DM_STATE_FILE, dmStateKey(conn), state)
+    saveDmState(DM_STATE_FILE, dmStateKey(conn), out)
   } catch (e) {
     process.stderr.write(`smalltalk: WARNING failed to persist DM replay state: ${e}\n`)
   }
@@ -986,7 +995,8 @@ async function replayMissedDms(conn: Connection): Promise<void> {
           content: `${serverPrefix(conn)}${text}`, channel: 'dm', nick: '*', ts: new Date().toISOString(),
           mention: false, source: host, human: 'unknown', replayed: true,
         }),
-        save: (s) => { st.dm = s; saveDmStateFor(conn, s) },
+        // runDmReplay saves only at the end of a pass: the one save allowed past dmReplaySince
+        save: (s) => { st.dm = s; saveDmStateFor(conn, s, true) },
         log: (line) => process.stderr.write(`smalltalk: [${host}] DM replay: ${line}\n`),
       })
       logConnEvent(
@@ -1985,6 +1995,9 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
         try {
           const c = pool.resolve(server)
           stateKey = connKey(c.config.host, c.config.port)
+          // its buffered DMs (in flight in the state deleted below) go out and record first (bounded)
+          coalescer.flushAll(normalizeHost(c.config.host) + '|')  // coalesceKey prefix (host, no port: a same-host conn flushes early, harmless)
+          await Promise.race([Promise.allSettled([...deliveries]), new Promise((r) => setTimeout(r, 2000))])
         } catch {
           stateKey = normalizeHost(server)
         }
