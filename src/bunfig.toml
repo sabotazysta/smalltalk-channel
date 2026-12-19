@@ -1,0 +1,3 @@
+[test]
+# global after-all: removes temp HOMEs left by tests/fake-ircd.ts startPlugin
+preload = ["./tests/cleanup-preload.ts"]

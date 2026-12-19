@@ -4,7 +4,7 @@
 // it registers the client under `forcedNick` whatever NICK it sent (Talk/ergo: "Chilli" -> "chilli").
 import * as net from 'net'
 import { spawn, type ChildProcess } from 'child_process'
-import { mkdtempSync } from 'fs'
+import { mkdtempSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 
@@ -161,9 +161,18 @@ export type Plugin = {
   stop: () => Promise<void>
 }
 
+// Temp HOMEs made here outlive a plugin's stop() on purpose (a restart reuses the same HOME via
+// extra.HOME), so they are removed once, after all tests — by tests/cleanup-preload.ts
+// (bun test fires neither 'exit' nor 'beforeExit', measured 2026-12-19).
+const tempHomes: string[] = []
+export function removeTempHomes() {
+  for (const d of tempHomes.splice(0)) rmSync(d, { recursive: true, force: true })
+}
+
 /** The real plugin (server.ts) over MCP stdio, HOME in a temp dir, collecting channel notifications. */
 export function startPlugin(port: number, nick: string, extra: Record<string, string> = {}): Plugin {
-  const home = extra.HOME ?? mkdtempSync(join(tmpdir(), 'stc-joins-'))  // extra.HOME: reuse (a restart)
+  let home = extra.HOME  // extra.HOME: reuse (a restart)
+  if (!home) { home = mkdtempSync(join(tmpdir(), 'stc-joins-')); tempHomes.push(home) }
   const proc = spawn('bun', ['run', join(import.meta.dir, '..', 'server.ts')], {
     env: {
       PATH: process.env.PATH ?? '', HOME: home,
