@@ -6,9 +6,9 @@
 // tags); without the cap, the wire output is the plain path: one signed PRIVMSG per part, [k/n]
 // across the series (send-parts.ts). Both paths go through the rejection watch (send-ack.ts).
 // Inbound: a batch from someone else is ONE notification.
-import { test, expect, describe, afterEach } from 'bun:test'
+import { test, expect, describe, afterEach, afterAll } from 'bun:test'
 import * as crypto from 'node:crypto'
-import { mkdtempSync, writeFileSync } from 'fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import IRC from 'irc-framework'
@@ -23,7 +23,9 @@ let plugin: Plugin | null = null
 afterEach(async () => { await plugin?.stop(); ircd?.close(); plugin = null; ircd = null })
 
 const { privateKey, publicKey } = crypto.generateKeyPairSync('ed25519')
-const keyPath = join(mkdtempSync(join(tmpdir(), 'stc-ml-key-')), 'id.pem')
+const keyDir = mkdtempSync(join(tmpdir(), 'stc-ml-key-'))
+const keyPath = join(keyDir, 'id.pem')
+afterAll(() => rmSync(keyDir, { recursive: true, force: true }))
 writeFileSync(keyPath, privateKey.export({ type: 'pkcs8', format: 'pem' }) as string, { mode: 0o600 })
 
 // send = SMALLTALK_MULTILINE_SEND (outgoing batches are opt-in; inbound assembly is always on)
