@@ -108,11 +108,14 @@ describe('outgoing with draft/multiline', () => {
     expect(end.command).toBe('BATCH')
     expect(end.params).toEqual(['-' + ref])
     expect(rest.every((m) => m.command === 'PRIVMSG' && m.tags.batch === ref && m.tags['+hanza.sig'] === undefined)).toBe(true)
-    expect(rest.map((m) => m.tags['draft/multiline-concat'] !== undefined)).toEqual([false, false, true, true, false])
+    expect(rest.map((m) => m.tags['draft/multiline-concat'] !== undefined)).toEqual([false, false, false, true, true, false])
     for (const m of rest) expect(Buffer.byteLength(m.params[1], 'utf8')).toBeLessThanOrEqual(400)
-    // what a multiline receiver reassembles == the text (minus the empty line), exactly
+    // the blank line travels as an EMPTY trailing param, written with the ':' (else the server sees no text)
+    expect(rest[1].params[1]).toBe('')
+    expect(ircd.lines.slice(from).some((l) => /^@batch=\S+ PRIVMSG #general :$/.test(l))).toBe(true)
+    // what a multiline receiver reassembles == the text, blank line included, exactly
     const joined = rest.map((m, i) => (i === 0 || m.tags['draft/multiline-concat'] !== undefined ? '' : '\n') + m.params[1]).join('')
-    expect(joined).toBe(`Cześć, raport:\n${LONG}\nkoniec`)
+    expect(joined).toBe(TEXT)
     expect(sigOk(start.tags, '#general', joined)).toBe(true)
     expect(rest.some((m) => /^\[\d+\/\d+\]/.test(m.params[1]))).toBe(false)   // one batch: no marker
   }, 20000)
@@ -211,5 +214,25 @@ describe('inbound multiline batch', () => {
     notes = plugin.notes.filter((n) => /pierwsza linia|druga|gęślą/.test(String(n.content)))
     expect(notes.length).toBe(1)
     expect(String(notes[0].content)).toContain('pierwsza linia chilli\ndruga zażółć gęślą')
+  }, 20000)
+
+  test('a blank line inside an inbound batch survives (empty PRIVMSG)', async () => {
+    const { ircd, plugin } = await boot(ML_CAPS, false)
+    ircd.send('@time=2026-12-20T20:00:00.000Z;msgid=m2;account=bob BATCH +b2 draft/multiline #general')
+    ircd.send('@batch=b2 :bob!u@h PRIVMSG #general :przed pusta')
+    ircd.send('@batch=b2 :bob!u@h PRIVMSG #general :')
+    ircd.send('@batch=b2 :bob!u@h PRIVMSG #general :po pustej')
+    ircd.send(':fake BATCH -b2')
+    const end = Date.now() + 5000
+    let notes: any[] = []
+    while (Date.now() < end) {
+      notes = plugin.notes.filter((n) => String(n.content).includes('przed pusta'))
+      if (notes.length) break
+      await sleep(25)
+    }
+    await sleep(500)
+    notes = plugin.notes.filter((n) => /przed pusta|po pustej/.test(String(n.content)))
+    expect(notes.length).toBe(1)
+    expect(String(notes[0].content)).toContain('przed pusta\n\npo pustej')
   }, 20000)
 })

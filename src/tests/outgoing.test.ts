@@ -16,7 +16,8 @@ function assertFits(batches: Piece[][], limits: { maxBytes: number; maxLines: nu
     expect(b.length).toBeLessThanOrEqual(limits.maxLines)
     expect(b[0].concat).toBe(false)
     for (const p of b) {
-      expect(p.text.length).toBeGreaterThan(0)
+      // an empty piece is a blank line of the text: allowed, but never a concat continuation
+      if (p.text.length === 0) expect(p.concat).toBe(false)
       expect(B(p.text)).toBeLessThanOrEqual(lineBytes)
     }
   }
@@ -63,15 +64,20 @@ describe('splitConcat', () => {
 })
 
 describe('planBatches', () => {
-  test('multi-line text fits one batch: one PRIVMSG per line, no marker', () => {
+  test('multi-line text fits one batch: one PRIVMSG per line (blank line kept), no marker', () => {
     const b = planBatches('pierwsza linia\n\ndruga linia\r\ntrzecia', ERGO, 400)
     expect(b.length).toBe(1)
     expect(b[0]).toEqual([
       { text: 'pierwsza linia', concat: false },
+      { text: '', concat: false },
       { text: 'druga linia', concat: false },
       { text: 'trzecia', concat: false },
     ])
-    expect(received(b)).toEqual(['pierwsza linia\ndruga linia\ntrzecia'])
+    expect(received(b)).toEqual(['pierwsza linia\n\ndruga linia\ntrzecia'])
+  })
+  test('leading/trailing blank lines are trimmed, inner ones kept', () => {
+    const b = planBatches('\n\na\n\n\nb\n\n', ERGO, 400)
+    expect(received(b)).toEqual(['a\n\n\nb'])
   })
 
   test('a line over the per-line budget -> concat continuation pieces, reassembled exactly', () => {
@@ -147,7 +153,7 @@ describe('planBatches', () => {
       const b = planBatches(text, limits, 400)
       assertFits(b, limits, 400)
       if (b.length > 1) received(b).forEach((m, i) => expect(m.startsWith(`[${i + 1}/${b.length}] `)).toBe(true))
-      else expect(received(b)[0] ?? '').toBe(text.split('\n').filter((l) => l).join('\n'))
+      else expect(received(b)[0] ?? '').toBe(text.replace(/^\n+/, '').replace(/\n+$/, ''))
       const got = received(b).map(stripMarker).join('').replace(/\s/g, '')
       expect(got).toBe(text.replace(/\s/g, ''))
     }
