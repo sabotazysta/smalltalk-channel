@@ -67,9 +67,22 @@ export function chunkLine(line: string, maxBytes: number): string[] {
   return chunks
 }
 
-/** Logical lines of a `send`/`dm` text: split on CR/LF, empty lines dropped (plain and multiline path). */
+/** Logical lines of a `send`/`dm` text: split on CR/LF, empty lines dropped (plain path: an empty PRIVMSG is not a message). */
 export function splitLines(text: string): string[] {
   return text.split(/\r\n|\n|\r/).filter(l => l.length > 0)
+}
+
+/**
+ * Lines for the multiline path: blank lines INSIDE the text are kept (a batch carries them as
+ * `PRIVMSG <target> :` and the receiver rebuilds the empty line); leading/trailing ones are dropped.
+ */
+export function splitLinesKeepInner(text: string): string[] {
+  const lines = text.split(/\r\n|\n|\r/)
+  let a = 0
+  let b = lines.length
+  while (a < b && lines[a].length === 0) a++
+  while (b > a && lines[b - 1].length === 0) b--
+  return lines.slice(a, b)
 }
 
 /**

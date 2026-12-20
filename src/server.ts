@@ -1695,7 +1695,9 @@ async function sendText(conn: Connection, target: string, text: string): Promise
         const m = new IRC.Message('PRIVMSG', target, p.text)
         m.tags.batch = ref
         if (p.concat) m.tags['draft/multiline-concat'] = ''
-        conn.client.raw(m)
+        // irc-framework serialises an empty last param WITHOUT the ':' ("PRIVMSG x "), which the
+        // server reads as a missing text — the blank line would vanish. Write it as "PRIVMSG x :".
+        conn.client.raw(p.text === '' ? m.to1459().replace(/ $/, ' :') : m)
       }
       conn.client.raw('BATCH', '-' + ref)
     }

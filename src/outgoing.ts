@@ -37,7 +37,7 @@ export function parseMultilineCap(value: string | undefined): MultilineLimits | 
   return { maxBytes, maxLines }
 }
 
-import { splitLines } from './send-parts'
+import { splitLinesKeepInner } from './send-parts'
 
 const bytes = (s: string) => Buffer.byteLength(s, 'utf8')
 
@@ -82,18 +82,23 @@ function pack(pieces: Piece[], maxBytes: number, maxLines: number): Piece[][] {
   const batches: Piece[][] = []
   let cur: Piece[] = []
   let used = 0
+  // A batch is a separate message: a blank line at its start or end carries nothing, so it is
+  // dropped there (and a batch never starts with an empty piece, which withMarker cannot prefix).
+  const close = () => {
+    while (cur.length && cur[cur.length - 1].text === '') cur.pop()
+    if (cur.length) batches.push(cur)
+    cur = []
+    used = 0
+  }
   for (const p of pieces) {
     const cost = bytes(p.text) + (cur.length > 0 && !p.concat ? 1 : 0)
-    if (cur.length > 0 && (used + cost > maxBytes || cur.length + 1 > maxLines)) {
-      batches.push(cur)
-      cur = []
-      used = 0
-    }
+    if (cur.length > 0 && (used + cost > maxBytes || cur.length + 1 > maxLines)) close()
+    if (cur.length === 0 && p.text === '') continue
     const first = cur.length === 0
     cur.push(first ? { text: p.text, concat: false } : p)   // a batch never starts with concat
     used += bytes(p.text) + (!first && !p.concat ? 1 : 0)
   }
-  if (cur.length) batches.push(cur)
+  close()
   return batches
 }
 
@@ -106,8 +111,8 @@ function withMarker(batch: Piece[], marker: string, lineBytes: number): Piece[] 
 }
 
 /**
- * Plan a text as multiline batches. Lines are split by splitLines (send-parts.ts, shared with
- * the plain path). Each batch fits `limits` (bytes and lines) including its [k/n] marker.
+ * Plan a text as multiline batches. Lines are split by splitLinesKeepInner (send-parts.ts): unlike
+ * the plain path, blank lines inside the text survive as empty pieces. Each batch fits `limits` (bytes and lines) including its [k/n] marker.
  * Piece size is clamped to the server's max-bytes. Returns null when the limits are too small to
  * plan safely (caller falls back to the plain PRIVMSG path) — never a batch over the limits.
  */
@@ -116,10 +121,13 @@ const MIN_PIECE_BYTES = 8   // room for any code point (4 B) plus something usef
 export function planBatches(text: string, limits: MultilineLimits, lineBytes: number): Piece[][] | null {
   if (limits.maxBytes < MIN_PIECE_BYTES) return null
   lineBytes = Math.min(lineBytes, limits.maxBytes)
-  const lines = splitLines(text)
+  const lines = splitLinesKeepInner(text)
   const piecesOf = (budget: number) => {
     const out: Piece[] = []
-    for (const line of lines) splitConcat(line, budget).forEach((t, i) => out.push({ text: t, concat: i > 0 }))
+    for (const line of lines) {
+      if (line.length === 0) { out.push({ text: '', concat: false }); continue }   // blank line inside the text
+      splitConcat(line, budget).forEach((t, i) => out.push({ text: t, concat: i > 0 }))
+    }
     return out
   }
   const single = pack(piecesOf(lineBytes), limits.maxBytes, limits.maxLines)
