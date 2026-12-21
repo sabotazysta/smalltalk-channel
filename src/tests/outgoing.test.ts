@@ -75,6 +75,36 @@ describe('planBatches', () => {
     ])
     expect(received(b)).toEqual(['pierwsza linia\n\ndruga linia\ntrzecia'])
   })
+  test('CRLF blank line is kept', () => {
+    expect(received(planBatches('a\r\n\r\nb', ERGO, 400))).toEqual(['a\n\nb'])
+  })
+  test('blank line right after a concat-split long line', () => {
+    const long = 'x'.repeat(500)
+    const b = planBatches(`${long}\n\ny`, ERGO, 400)
+    expect(b.length).toBe(1)
+    expect(b[0].map((p) => [p.text.length, p.concat])).toEqual([[400, false], [100, true], [0, false], [1, false]])
+    expect(received(b)).toEqual([`${long}\n\ny`])
+  })
+  test('maxLines filled by blank lines -> several batches, none starts or ends blank, content kept', () => {
+    const limits = { maxBytes: 4096, maxLines: 3 }
+    const b = planBatches('a\n\n\n\nb\n\nc', limits, 400)
+    expect(b.length).toBeGreaterThan(1)
+    assertFits(b, limits, 400)
+    for (const batch of b) {
+      expect(stripMarker(batch[0].text).length).toBeGreaterThan(0)
+      expect(batch[batch.length - 1].text.length).toBeGreaterThan(0)
+    }
+    expect(received(b).map(stripMarker).join('').replace(/\s/g, '')).toBe('abc')
+  })
+  test('batch split landing on a blank line drops it at the edge (each batch is its own message)', () => {
+    const limits = { maxBytes: 20, maxLines: 100 }
+    const b = planBatches('aaaa\n\nbbbb\n\ncccc\n\ndddd', limits, 400)
+    expect(b.length).toBeGreaterThan(1)
+    assertFits(b, limits, 400)
+    for (const batch of b) expect(batch[batch.length - 1].text.length).toBeGreaterThan(0)
+    // the blank line at the boundary is dropped, the inner ones are kept
+    expect(received(b)).toEqual(['[1/2] aaaa\n\nbbbb', '[2/2] cccc\n\ndddd'])
+  })
   test('leading/trailing blank lines are trimmed, inner ones kept', () => {
     const b = planBatches('\n\na\n\n\nb\n\n', ERGO, 400)
     expect(received(b)).toEqual(['a\n\n\nb'])
@@ -152,6 +182,11 @@ describe('planBatches', () => {
       const limits = { maxBytes: 200 + rnd(4000), maxLines: 2 + rnd(100) }
       const b = planBatches(text, limits, 400)
       assertFits(b, limits, 400)
+      // a batch never starts or ends with a blank line (it would be an empty edge of a message)
+      for (const batch of b) {
+        expect(stripMarker(batch[0].text).length).toBeGreaterThan(0)
+        expect(batch[batch.length - 1].text.length).toBeGreaterThan(0)
+      }
       if (b.length > 1) received(b).forEach((m, i) => expect(m.startsWith(`[${i + 1}/${b.length}] `)).toBe(true))
       else expect(received(b)[0] ?? '').toBe(text.replace(/^\n+/, '').replace(/\n+$/, ''))
       const got = received(b).map(stripMarker).join('').replace(/\s/g, '')
