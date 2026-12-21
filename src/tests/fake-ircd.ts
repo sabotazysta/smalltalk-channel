@@ -180,6 +180,7 @@ export type Plugin = {
   err: () => string
   call: (name: string, args?: Record<string, unknown>) => Promise<any>
   stop: () => Promise<void>
+  init: Promise<any>  // the MCP initialize reply (serverInfo, instructions)
 }
 
 // Temp HOMEs made here outlive a plugin's stop() on purpose (a restart reuses the same HOME via
@@ -224,9 +225,9 @@ export function startPlugin(port: number, nick: string, extra: Record<string, st
     replies.set(n, r)
     proc.stdin!.write(JSON.stringify({ jsonrpc: '2.0', id: n, method, params }) + '\n')
   })
-  void rpc('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 't', version: '0' } })
+  const init = rpc('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 't', version: '0' } })
   return {
-    proc, home, notes, err: () => errBuf,
+    proc, home, notes, err: () => errBuf, init,
     call: (name, args = {}) => rpc('tools/call', { name, arguments: args }),
     stop: () => new Promise<void>((r) => { proc.on('close', () => r()); proc.kill('SIGTERM'); setTimeout(r, 2000) }),
   }
