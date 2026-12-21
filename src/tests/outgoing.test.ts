@@ -184,7 +184,7 @@ describe('planBatches', () => {
       assertFits(b, limits, 400)
       // a batch never starts or ends with a blank line (it would be an empty edge of a message)
       for (const batch of b) {
-        expect(stripMarker(batch[0].text).length + (batch.length > 1 ? 1 : 0)).toBeGreaterThan(0)
+        expect(stripMarker(batch[0].text).length).toBeGreaterThan(0)
         expect(batch[batch.length - 1].text.length).toBeGreaterThan(0)
       }
       if (b.length > 1) received(b).forEach((m, i) => expect(m.startsWith(`[${i + 1}/${b.length}] `)).toBe(true))
