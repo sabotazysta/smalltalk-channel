@@ -279,6 +279,8 @@ import { ReplyBuffer, replyTagOf, replyPrefix, type BufferedMsg } from './reply'
 type PendingHistory = {
   /** History target (channel, or `dm:<nick>`) when the map key is not that target itself. */
   target?: string
+  /** Socket generation the request was SENT on (set by sendHistory); only the current one is matched. */
+  gen?: number
   /** reply lookup that timed out: still owns the next answer for its target (the server replies in order) */
   abandoned?: boolean
   batchId: string | null
@@ -317,6 +319,7 @@ type ConnState = {
   dmFailed: InFlight  // DMs whose notification failed (not marked): the watermark stays below them until delivered
   replies: ReplyBuffer  // msgid -> recently seen PRIVMSG, for `+draft/reply` quotes (reply.ts)
   replyLookups: Map<string, Promise<BufferedMsg | null>>  // CHATHISTORY AROUND in flight, per `<peer> <msgid>`
+  historyGen: number  // socket generation: +1 on every socket close (see sendHistory)
 }
 
 const connStates = new Map<string, ConnState>()
@@ -362,6 +365,7 @@ function getState(host: string, port: number): ConnState {
       dmFailed: new Map(),
       replies: new ReplyBuffer(),
       replyLookups: new Map(),
+      historyGen: 0,
     }
     connStates.set(key, s)
   }
@@ -670,6 +674,21 @@ function withReply(reply: ReplyCtx | null, route: (m: Incoming) => void): (m: In
 }
 
 /**
+ * The ONLY way a request enters pendingHistory. Not connected ⇒ nothing is registered or sent
+ * (returns false; the caller settles at once). Otherwise the entry records the socket generation it
+ * is sent on, and batch/FAIL matching considers only the current generation — so a request created
+ * or sent on an old socket can never claim an answer on a new one.
+ */
+function sendHistory(conn: Connection, key: string, entry: PendingHistory, line: string): boolean {
+  if (conn.status !== 'connected') return false
+  const st = getState(conn.config.host, conn.config.port)
+  entry.gen = st.historyGen
+  st.pendingHistory.set(key, entry)
+  conn.client.raw(line)
+  return true
+}
+
+/**
  * One message by msgid: `CHATHISTORY AROUND <peer> msgid=<id> 3`, through the same batch collection
  * as fetch_history (an extra pendingHistory entry with its own key). Limit 3, not 1: ergo's AROUND
  * starts BEFORE the selector, so 1 may return the neighbour; the hit is picked by msgid.
@@ -697,12 +716,11 @@ function chathistoryAround(conn: Connection, peer: string, msgid: string): Promi
         resolve(m ? st.replies.get(msgid)! : null)
       },
     }
-    st.pendingHistory.set(key, entry)
+    let sent = false
     try {
-      conn.client.raw(`CHATHISTORY AROUND ${peer} msgid=${msgid} 3`)
-    } catch {
-      clearTimeout(timer); st.pendingHistory.delete(key); resolve(null)
-    }
+      sent = sendHistory(conn, key, entry, `CHATHISTORY AROUND ${peer} msgid=${msgid} 3`)
+    } catch {}
+    if (!sent) { clearTimeout(timer); st.pendingHistory.delete(key); resolve(null) }
   })
 }
 
@@ -991,7 +1009,10 @@ function chathistoryTargetsPage(conn: Connection, since: string, limit: number):
       for (const t of types) conn.client.removeListener(`batch start ${t}`, onBatch)
     }
     // irc-framework emits `batch start` once the whole batch is in, with its commands attached
+    const st = getState(conn.config.host, conn.config.port)
+    const gen = st.historyGen
     const onBatch = (event: { commands?: Array<{ command: string; params: string[] }> }) => {
+      if (st.historyGen !== gen) return  // an answer on a newer socket is not ours (see sendHistory)
       done()
       const targets: Array<{ nick: string; ts: string }> = []
       let rawCount = 0
@@ -1005,6 +1026,7 @@ function chathistoryTargetsPage(conn: Connection, since: string, limit: number):
       resolve({ targets, rawCount })
     }
     const timer = setTimeout(() => { done(); reject(new Error('CHATHISTORY TARGETS timed out')) }, DM_REPLAY_QUERY_TIMEOUT_MS)
+    if (conn.status !== 'connected') { done(); reject(new Error('not connected: CHATHISTORY TARGETS not sent')); return }
     for (const t of types) conn.client.on(`batch start ${t}`, onBatch)
     conn.client.raw(`CHATHISTORY TARGETS timestamp=${since} timestamp=${TARGETS_END} ${limit}`)
   })
@@ -1023,8 +1045,10 @@ function chathistoryLatest(conn: Connection, nick: string, since: string, limit:
       st.pendingHistory.delete(historyKey)
       reject(new Error('CHATHISTORY LATEST timed out'))
     }, DM_REPLAY_QUERY_TIMEOUT_MS)
-    st.pendingHistory.set(historyKey, { batchId: null, messages: [], resolve, reject, timer })
-    conn.client.raw(`CHATHISTORY LATEST ${nick} timestamp=${since} ${limit}`)
+    if (!sendHistory(conn, historyKey, { batchId: null, messages: [], resolve, reject, timer }, `CHATHISTORY LATEST ${nick} timestamp=${since} ${limit}`)) {
+      clearTimeout(timer)
+      reject(new Error('not connected: CHATHISTORY LATEST not sent'))
+    }
   }).then((msgs) => msgs.map((m) => ({ ...m, ts: m.tags?.time ?? m.ts })))  // server time, see the live DM path
 }
 
@@ -1382,7 +1406,7 @@ pool.onBatchStartChathistory = (conn, event) => {
   // the server answers in order) — fetch_history/DM replay under the target itself, reply lookups
   // under their own key with `target` set.
   for (const [key, pending] of st.pendingHistory) {
-    if ((pending.target ?? key) !== historyKey || pending.batchId !== null) continue
+    if ((pending.target ?? key) !== historyKey || pending.batchId !== null || pending.gen !== st.historyGen) continue
     pending.batchId = event.id
     st.batchIdToChannel.set(event.id, key)
     break
@@ -1400,7 +1424,7 @@ pool.onFail = (conn, params) => {
   if ((params[0] ?? '').toUpperCase() !== 'CHATHISTORY' || (params[2] ?? '').toUpperCase() === 'TARGETS') return
   const st = getState(conn.config.host, conn.config.port)
   for (const [key, pending] of st.pendingHistory) {
-    if (pending.batchId !== null) continue
+    if (pending.batchId !== null || pending.gen !== st.historyGen) continue
     clearTimeout(pending.timer)
     st.pendingHistory.delete(key)
     pending.reject(new Error(`server refused CHATHISTORY: ${params.slice(1).join(' ')}`))
@@ -1450,6 +1474,7 @@ pool.onSocketClose = (conn) => {
   }
   st.batchIdToChannel.clear()
   st.replyLookups.clear()
+  st.historyGen++
   // Don't clear joinedChannels — needed for rejoin on reconnect
 }
 
@@ -1945,8 +1970,10 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
             st.pendingHistory.delete(historyKey)
             reject(new Error('CHATHISTORY request timed out — server may not support the chathistory capability'))
           }, 10_000)
-          st.pendingHistory.set(historyKey, { batchId: null, messages: [], resolve, reject, timer })
-          conn.client.raw(`CHATHISTORY LATEST ${channel} * ${limit}`)
+          if (!sendHistory(conn, historyKey, { batchId: null, messages: [], resolve, reject, timer }, `CHATHISTORY LATEST ${channel} * ${limit}`)) {
+            clearTimeout(timer)
+            reject(new Error(`not connected to ${normalizeHost(conn.config.host)} — fetch_history needs a live connection, try again after reconnect`))
+          }
         })
 
         if (messages.length === 0) {

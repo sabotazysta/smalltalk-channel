@@ -254,6 +254,51 @@ describe('+draft/reply end to end', () => {
     expect(cut?.content).toBe('[DM from jedrzej]: [odpowiedź na wiadomość own10, treść niedostępna] przed zerwaniem')
   }, 30000)
 
+  test('a lookup that starts after the link dropped (slow keyring) registers nothing; missed DM replayed', async () => {
+    const keyring = Bun.serve({ port: 0, fetch: async () => { await sleep(1500); return new Response('no', { status: 404 }) } })
+    try {
+      const { ircd, plugin } = await boot({ HANZA_KEYRING_URL: `http://127.0.0.1:${keyring.port}` }, (d) => { d.capLs += ' draft/chathistory' })
+      const sig = '+hanza.v=1;+hanza.sig=AAAA;+hanza.kid=k-j;+hanza.ts=1'
+      ircd.send(`@time=${now()};msgid=r20;${sig};+draft/reply=own11 ${J} PRIVMSG chilli :podpisana odpowiedź`)
+      await sleep(100)
+      ircd.sock!.destroy()  // the reply lookup runs only after the keyring answers, on a dead link
+      await sleep(200)
+      ircd.history.push({ nick: 'jedrzej', ts: now(), msgid: 'missed2', text: 'przegapiona po zerwaniu' })
+      const end = Date.now() + 15000
+      while (Date.now() < end && !plugin.notes.some((n) => String(n.content).includes('przegapiona po zerwaniu'))) await sleep(50)
+      const missed = plugin.notes.find((n) => String(n.content).includes('przegapiona po zerwaniu'))
+      expect(missed?.meta?.replayed).toBe('true')
+      const cut = plugin.notes.find((n) => n.meta?.reply_to === 'own11')
+      expect(String(cut?.content)).toContain('[odpowiedź na wiadomość own11, treść niedostępna] podpisana odpowiedź')
+      expect(ircd.count(/^CHATHISTORY AROUND/)).toBe(0)  // never sent: the link was down
+    } finally {
+      keyring.stop(true)
+    }
+  }, 30000)
+
+  test('a history query created while the link is down registers nothing (DM replay retried after reconnect)', async () => {
+    const { ircd, plugin } = await boot({}, (d) => { d.capLs += ' draft/chathistory' })
+    const t = Date.now()
+    ircd.history.push(
+      { nick: 'alice', ts: new Date(t + 1000).toISOString(), msgid: 'al1', text: 'od alice' },
+      { nick: 'bob', ts: new Date(t + 2000).toISOString(), msgid: 'bo1', text: 'od boba' },
+    )
+    // replay pass 1 (after the first drop): the link drops again while alice's LATEST is out, so
+    // the pass moves on to bob with the link down — that query must not be left registered
+    let dropped = false
+    ircd.beforeHistory = (q) => {
+      if (!dropped && q.startsWith('LATEST alice')) { dropped = true; ircd.sock!.destroy() }
+    }
+    ircd.sock!.destroy()
+    const end = Date.now() + 20000
+    const got = (txt: string) => plugin.notes.some((n) => String(n.content).includes(txt) && n.meta?.replayed === 'true')
+    while (Date.now() < end && !(got('od alice') && got('od boba'))) await sleep(50)
+    expect(dropped).toBe(true)
+    expect(got('od alice')).toBe(true)
+    expect(got('od boba')).toBe(true)
+    expect(plugin.err()).not.toContain('already pending')
+  }, 30000)
+
   test('FAIL CHATHISTORY settles the lookup at once and the next fetch_history gets its own batch', async () => {
     const { ircd, plugin } = await boot()
     ircd.aroundFail = true
