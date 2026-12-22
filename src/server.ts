@@ -630,6 +630,9 @@ const REPLY_LOOKUP_MS = 2000
 // commands in order, so its late answer still comes before any later request's; past fetch_history's
 // own 10 s timeout a request queued behind it would have failed anyway.
 const REPLY_TOMBSTONE_MS = 10_000
+// Per-lookup sequence: every AROUND sent has its own pendingHistory entry (one waiter per answer);
+// a later lookup for the same msgid must never overwrite one still holding its place.
+let replyLookupSeq = 0
 
 type ReplyCtx = { prefix: string; meta: Record<string, string> }
 
@@ -678,7 +681,7 @@ function withReply(reply: ReplyCtx | null, route: (m: Incoming) => void): (m: In
 function chathistoryAround(conn: Connection, peer: string, msgid: string): Promise<BufferedMsg | null> {
   const st = getState(conn.config.host, conn.config.port)
   const target = /^[#&]/.test(peer) ? peer.toLowerCase() : `dm:${peer.toLowerCase()}`
-  const key = `reply:${target} ${msgid}`
+  const key = `reply:${++replyLookupSeq} ${target} ${msgid}`
   return new Promise<BufferedMsg | null>((resolve) => {
     const timer = setTimeout(() => {
       resolve(null)
@@ -1391,6 +1394,8 @@ pool.onBatchStartChathistory = (conn, event) => {
 // matched by ORDER: it answers the oldest request still waiting (timed-out lookups included). The
 // request is settled now (a reply lookup resolves null, fetch_history rejects) instead of claiming
 // the next request's batch. TARGETS has its own listener (chathistoryTargetsPage), not this queue.
+// Known edge: a request already dropped from the map (fetch_history after 10 s, a lookup after
+// ~12 s) whose FAIL comes later still is attributed to the next waiter, which then fails wrongly.
 pool.onFail = (conn, params) => {
   if ((params[0] ?? '').toUpperCase() !== 'CHATHISTORY' || (params[2] ?? '').toUpperCase() === 'TARGETS') return
   const st = getState(conn.config.host, conn.config.port)

@@ -224,6 +224,19 @@ describe('+draft/reply end to end', () => {
     expect(String(r?.result?.content?.[0]?.text)).toContain('prawdziwa linia')
   }, 20000)
 
+  test('two replies to the same msgid after the first lookup timed out: each AROUND has its own waiter', async () => {
+    const { ircd, plugin } = await boot()
+    ircd.beforeHistory = (q) => (q.startsWith('AROUND') ? sleep(3000) : undefined)
+    ircd.send(`@time=${now()};msgid=r17;+draft/reply=own9 ${J} PRIVMSG chilli :pierwsza`)
+    await waitHigh(plugin, 1, 5000)
+    ircd.send(`@time=${now()};msgid=r18;+draft/reply=own9 ${J} PRIVMSG chilli :druga`)
+    await waitHigh(plugin, 2, 5000)
+    expect(ircd.count(/^CHATHISTORY AROUND jedrzej msgid=own9/)).toBe(2)
+    ircd.history.push({ nick: 'jedrzej', ts: now(), msgid: 'real3', text: 'prawdziwa linia' })
+    const r = await plugin.call('fetch_history', { channel: 'jedrzej' })
+    expect(String(r?.result?.content?.[0]?.text)).toContain('prawdziwa linia')
+  }, 30000)
+
   test('FAIL CHATHISTORY settles the lookup at once and the next fetch_history gets its own batch', async () => {
     const { ircd, plugin } = await boot()
     ircd.aroundFail = true

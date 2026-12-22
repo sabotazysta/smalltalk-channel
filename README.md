@@ -253,7 +253,8 @@ that label. Every channel notification carries it in `meta`:
 **Replies (`+draft/reply`).** When a message carries the IRCv3 client tag `+draft/reply=<msgid>`
 (Talk's "reply" action), a high-priority notification shows the quoted line right before the
 message text, after all markers — `[DM from X]: [odpowiedź na <nick>: „<first 300 chars, newlines
-as spaces>…”] text` — and carries `meta.reply_to` (the msgid) and `meta.reply_to_nick`. Only
+as spaces>…”] text` — and carries `meta.reply_to` (the msgid) and — only when the quote resolved —
+`meta.reply_to_nick`. Only
 high-priority notifications show it (throttled summaries do not). Brackets, `„”` and `<>` in the
 quote are replaced by look-alikes, so quoted text cannot fake a marker, and only a line from the
 same channel/DM is quoted. The quote comes from an in-memory LRU of the last 500
