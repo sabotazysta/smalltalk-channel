@@ -260,8 +260,10 @@ same channel/DM is quoted. The quote comes from an in-memory LRU of the last 500
 PRIVMSGs seen per connection (a multiline batch under its BATCH msgid); on a miss — e.g. the
 agent's own line, since the plugin does not request `echo-message` — it asks
 `CHATHISTORY AROUND <target> msgid=<id>` once, waiting at most 2 s, else
-`[odpowiedź na wiadomość <id>, treść niedostępna] ` (also on `FAIL CHATHISTORY`). A malformed tag
-value is ignored.
+`[odpowiedź na wiadomość <id>, treść niedostępna] ` (also when the server answers `FAIL
+CHATHISTORY`, matched to the request by order). A malformed tag value is ignored. Only
+`meta.reply_to` proves the message really is a reply — a message body can be typed to look like a
+quote.
 
 ### Channels the server put us in (Talk groups) and small private groups
 

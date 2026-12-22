@@ -279,8 +279,7 @@ import { ReplyBuffer, replyTagOf, replyPrefix, type BufferedMsg } from './reply'
 type PendingHistory = {
   /** History target (channel, or `dm:<nick>`) when the map key is not that target itself. */
   target?: string
-  /** reply lookup: the msgid it asked for; `abandoned` once it timed out (claims only a batch holding it) */
-  wantMsgid?: string
+  /** reply lookup that timed out: still owns the next answer for its target (the server replies in order) */
   abandoned?: boolean
   batchId: string | null
   lastMultilineId?: string
@@ -627,7 +626,10 @@ async function handleMessage(conn: Connection, event: {
 }
 
 const REPLY_LOOKUP_MS = 2000
-const REPLY_TOMBSTONE_MS = 5000
+// How long a timed-out lookup keeps its place in the answer queue. ergo answers one client's
+// commands in order, so its late answer still comes before any later request's; past fetch_history's
+// own 10 s timeout a request queued behind it would have failed anyway.
+const REPLY_TOMBSTONE_MS = 10_000
 
 type ReplyCtx = { prefix: string; meta: Record<string, string> }
 
@@ -669,8 +671,9 @@ function withReply(reply: ReplyCtx | null, route: (m: Incoming) => void): (m: In
  * as fetch_history (an extra pendingHistory entry with its own key). Limit 3, not 1: ergo's AROUND
  * starts BEFORE the selector, so 1 may return the neighbour; the hit is picked by msgid.
  * Never rejects: null on timeout, FAIL, an error or a miss. After a timeout the entry stays for
- * REPLY_TOMBSTONE_MS but claims only a batch that contains its msgid (onBatchStartChathistory), so
- * a late answer is absorbed and never swallows the next fetch_history on that target.
+ * REPLY_TOMBSTONE_MS and still takes the next answer for its target (batch or FAIL), whatever it
+ * holds — answers come in request order, so its late answer is absorbed instead of being handed to
+ * the next fetch_history on that target (whose own batch would then be lost).
  */
 function chathistoryAround(conn: Connection, peer: string, msgid: string): Promise<BufferedMsg | null> {
   const st = getState(conn.config.host, conn.config.port)
@@ -683,7 +686,7 @@ function chathistoryAround(conn: Connection, peer: string, msgid: string): Promi
       setTimeout(() => { if (st.pendingHistory.get(key) === entry) st.pendingHistory.delete(key) }, REPLY_TOMBSTONE_MS)
     }, REPLY_LOOKUP_MS)
     const entry: PendingHistory = {
-      target, wantMsgid: msgid, batchId: null, messages: [], timer, reject: () => resolve(null),
+      target, batchId: null, messages: [], timer, reject: () => resolve(null),
       resolve: (msgs) => {
         clearTimeout(timer)
         const m = msgs.find((h) => h.msgid === msgid)
@@ -1377,22 +1380,22 @@ pool.onBatchStartChathistory = (conn, event) => {
   // under their own key with `target` set.
   for (const [key, pending] of st.pendingHistory) {
     if ((pending.target ?? key) !== historyKey || pending.batchId !== null) continue
-    if (pending.abandoned && !event.commands?.some((c) => c.tags?.msgid === pending.wantMsgid)) continue
     pending.batchId = event.id
     st.batchIdToChannel.set(event.id, key)
     break
   }
 }
 
-// `FAIL CHATHISTORY <code> [<subcommand> <target>] :text` — the server will send no batch for the
-// oldest open request on that target: settle it now (a reply lookup resolves null, fetch_history
-// rejects) instead of leaving it to claim the batch of the next request.
+// `FAIL CHATHISTORY <code> <subcommand> [<target>] :text` — ergo names the target only for
+// INVALID_TARGET (MESSAGE_ERROR / INVALID_PARAMS carry just the subcommand), so the refusal is
+// matched by ORDER: it answers the oldest request still waiting (timed-out lookups included). The
+// request is settled now (a reply lookup resolves null, fetch_history rejects) instead of claiming
+// the next request's batch. TARGETS has its own listener (chathistoryTargetsPage), not this queue.
 pool.onFail = (conn, params) => {
-  if ((params[0] ?? '').toUpperCase() !== 'CHATHISTORY') return
+  if ((params[0] ?? '').toUpperCase() !== 'CHATHISTORY' || (params[2] ?? '').toUpperCase() === 'TARGETS') return
   const st = getState(conn.config.host, conn.config.port)
-  const named = new Set(params.slice(1, -1).flatMap((p) => [p.toLowerCase(), `dm:${p.toLowerCase()}`]))
   for (const [key, pending] of st.pendingHistory) {
-    if (pending.batchId !== null || pending.abandoned || !named.has(pending.target ?? key)) continue
+    if (pending.batchId !== null) continue
     clearTimeout(pending.timer)
     st.pendingHistory.delete(key)
     pending.reject(new Error(`server refused CHATHISTORY: ${params.slice(1).join(' ')}`))

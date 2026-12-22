@@ -212,15 +212,16 @@ describe('+draft/reply end to end', () => {
     expect(dm.meta.reply_to_nick).toBeUndefined()
   }, 20000)
 
-  test('lookup that timed out does not swallow the next fetch_history on that target', async () => {
+  test('slow AROUND miss (> 2 s, answered in order) does not swallow the next fetch_history', async () => {
     const { ircd, plugin } = await boot()
-    ircd.beforeHistory = (q) => (q.startsWith('AROUND') ? sleep(8000) : undefined)
+    ircd.beforeHistory = (q) => (q.startsWith('AROUND') ? sleep(3000) : undefined)
     ircd.send(`@time=${now()};msgid=r15;+draft/reply=late ${J} PRIVMSG chilli :hej`)
-    await waitHigh(plugin, 1, 5000)
-    const t0 = Date.now()
+    const got = await waitHigh(plugin, 1, 5000)
+    expect(got[0].content).toBe('[DM from jedrzej]: [odpowiedź na wiadomość late, treść niedostępna] hej')
+    // the AROUND answer (empty: msgid not in history) is still queued at the server
+    ircd.history.push({ nick: 'jedrzej', ts: now(), msgid: 'real1', text: 'prawdziwa linia' })
     const r = await plugin.call('fetch_history', { channel: 'jedrzej' })
-    expect(String(r?.result?.content?.[0]?.text)).toContain('no history available for jedrzej')
-    expect(Date.now() - t0).toBeLessThan(2000)
+    expect(String(r?.result?.content?.[0]?.text)).toContain('prawdziwa linia')
   }, 20000)
 
   test('FAIL CHATHISTORY settles the lookup at once and the next fetch_history gets its own batch', async () => {
@@ -229,8 +230,9 @@ describe('+draft/reply end to end', () => {
     const t0 = Date.now()
     ircd.send(`@time=${now()};msgid=r16;+draft/reply=nope ${J} PRIVMSG chilli :hej`)
     await ircd.waitFor(/^CHATHISTORY AROUND/)
+    ircd.history.push({ nick: 'jedrzej', ts: now(), msgid: 'real2', text: 'prawdziwa linia' })
     const r = await plugin.call('fetch_history', { channel: 'jedrzej' })
-    expect(String(r?.result?.content?.[0]?.text)).toContain('no history available for jedrzej')
+    expect(String(r?.result?.content?.[0]?.text)).toContain('prawdziwa linia')
     const got = await waitHigh(plugin, 1)
     expect(got[0].content).toBe('[DM from jedrzej]: [odpowiedź na wiadomość nope, treść niedostępna] hej')
     expect(Date.now() - t0).toBeLessThan(1800)
