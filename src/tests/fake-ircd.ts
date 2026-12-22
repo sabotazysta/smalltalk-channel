@@ -22,6 +22,8 @@ export class FakeIrcd {
   capLs = 'sasl server-time message-tags batch account-tag'  // advertised in CAP LS
   /** DMs to the client kept as server history: answered to CHATHISTORY TARGETS / LATEST. */
   history: Array<{ nick: string; ts: string; msgid: string; text: string; tags?: string }> = []
+  /** Channel/DM lines answered to CHATHISTORY AROUND <target> msgid=<id> <limit> (`from` sent it to `to`). */
+  aroundHistory: Array<{ from: string; to: string; ts: string; msgid: string; text: string }> = []
   /** Awaited before a CHATHISTORY query is answered (gets the query line minus the command). */
   beforeHistory: ((query: string) => void | Promise<void>) | null = null
   private buf = ''
@@ -146,6 +148,13 @@ export class FakeIrcd {
       const rows = this.history.filter((m) => m.nick.toLowerCase() === nick && at(m.ts) > at(rest[2])).sort(byTs).slice(-Number(rest[3]))
       this.send(`:fake BATCH +${id} chathistory ${rest[1]}`)
       for (const m of rows) this.send(`@batch=${id};time=${m.ts};msgid=${m.msgid}${m.tags ? ';' + m.tags : ''} :${m.nick}!u@h PRIVMSG ${this.forcedNick} :${m.text}`)
+      this.send(`:fake BATCH -${id}`)
+    } else if (sub === 'AROUND') {
+      // ergo-like: starts one line BEFORE the selector, so the hit is not necessarily first
+      const i = this.aroundHistory.findIndex((m) => `msgid=${m.msgid}` === rest[2])
+      const rows = i < 0 ? [] : this.aroundHistory.slice(Math.max(0, i - 1), Math.max(0, i - 1) + Number(rest[3]))
+      this.send(`:fake BATCH +${id} chathistory ${rest[1]}`)
+      for (const m of rows) this.send(`@batch=${id};time=${m.ts};msgid=${m.msgid} :${m.from}!u@h PRIVMSG ${m.to} :${m.text}`)
       this.send(`:fake BATCH -${id}`)
     }
   }

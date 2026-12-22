@@ -275,7 +275,10 @@ function multipartWarning(n: number): string {
 import { joinPieces, parseMultilineCap, planBatches } from './outgoing'
 import { randomBytes } from 'node:crypto'
 import IRC from 'irc-framework'
+import { ReplyBuffer, replyTagOf, replyPrefix, type BufferedMsg } from './reply'
 type PendingHistory = {
+  /** History target (channel, or `dm:<nick>`) when the map key is not that target itself. */
+  target?: string
   batchId: string | null
   lastMultilineId?: string
   messages: HistoryMessage[]
@@ -310,6 +313,8 @@ type ConnState = {
   dmReplaySince: string | undefined  // state.lastTs snapshot taken at REGISTERED
   dmInFlight: InFlight  // live DM fragments accepted but not yet delivered: dedup key -> server-time ms
   dmFailed: InFlight  // DMs whose notification failed (not marked): the watermark stays below them until delivered
+  replies: ReplyBuffer  // msgid -> recently seen PRIVMSG, for `+draft/reply` quotes (reply.ts)
+  replyLookups: Map<string, Promise<BufferedMsg | null>>  // CHATHISTORY AROUND in flight, per msgid
 }
 
 const connStates = new Map<string, ConnState>()
@@ -353,6 +358,8 @@ function getState(host: string, port: number): ConnState {
       dmReplaySince: undefined,
       dmInFlight: new Map(),
       dmFailed: new Map(),
+      replies: new ReplyBuffer(),
+      replyLookups: new Map(),
     }
     connStates.set(key, s)
   }
@@ -424,11 +431,13 @@ function emitHighPriority(opts: {
   /** Ile PRIVMSG-ow sklejono w te jedna wypowiedz. W meta, nie w tresci — informacja
    *  diagnostyczna nie ma zasmiecac tego, co czyta odbiorca. */
   parts?: number
+  /** `+draft/reply`: quote prepended to the content, reply_to / reply_to_nick in meta */
+  reply?: ReplyCtx
 }): Promise<void> {
   return mcp.notification({
     method: 'notifications/claude/channel',
     params: {
-      content: opts.content,
+      content: (opts.reply?.prefix ?? '') + opts.content,
       meta: {
         channel: opts.channel,
         nick: opts.nick,
@@ -441,6 +450,7 @@ function emitHighPriority(opts: {
         ...(opts.replayed ? { replayed: 'true' } : {}),
         ...(opts.smallGroup ? { small_group: 'true' } : {}),
         ...(opts.parts && opts.parts > 1 ? { parts: String(opts.parts) } : {}),
+        ...opts.reply?.meta,
       },
     },
   })
@@ -529,6 +539,13 @@ async function handleMessage(conn: Connection, event: {
     return
   }
 
+  // Every live PRIVMSG (a multiline batch arrives here already joined, under the BATCH's msgid)
+  // is kept for quoting when someone replies to it. Own lines only with echo-message, which the
+  // plugin does not request — a reply to one of ours is resolved via CHATHISTORY instead.
+  const isOwn = event.nick === myNick
+  const peer = /^[#&]/.test(event.target) || isOwn ? event.target : event.nick
+  if (event.tags?.msgid) st.replies.set(event.tags.msgid, { nick: event.nick, text: event.message, target: peer })
+
   // Count live messages (excludes chathistory replays; includes own for accurate totals)
   if (event.nick !== conn.config.nick) totalMessagesReceived++
 
@@ -565,6 +582,9 @@ async function handleMessage(conn: Connection, event: {
   // TIER 3: Own messages
   if (event.nick === myNick) return
 
+  // `+draft/reply`: the quote is looked up in parallel with the rest; at most REPLY_LOOKUP_MS on a miss
+  const replyP = replyContext(conn, event.tags, peer)
+
   // TIER 1: Direct messages
   if (isDM) {
     // Recorded for DM replay after a restart; a DM already delivered by a replay is not repeated.
@@ -584,9 +604,10 @@ async function handleMessage(conn: Connection, event: {
       // Receipt signal: show "typing…" to the sender, like the Telegram plugin does.
       st.typing.onDmReceived(conn.client, myNick, event.nick)
       const cls = await classifySender(event.tags, event.nick, event.target, event.message, source)
-      coalesceIncoming(conn, event, ts, cls, (m) => {
+      const reply = await replyP
+      coalesceIncoming(conn, event, ts, cls, withReply(reply, (m) => {
         trackDelivery(deliverDm(conn, { ...rec, text: m.body, ts: m.ts, tags: event.tags }, event.target, m))
-      }, rec)
+      }), rec, reply !== null)
     })
     return
   }
@@ -600,7 +621,75 @@ async function handleMessage(conn: Connection, event: {
   // +i and member count decide the small-group tier: wait (bounded) for a MODE/NAMES just asked
   if (!st.modesKnown.has(targetLower) && !SHARED_CHANNELS.has(targetLower)) await awaitChannelInfo(conn, targetLower)
 
-  coalesceIncoming(conn, event, ts, cls, (m) => routeChannel(conn, event.target, event.nick, m))
+  const reply = await replyP
+  coalesceIncoming(conn, event, ts, cls, withReply(reply, (m) => routeChannel(conn, event.target, event.nick, m)), undefined, reply !== null)
+}
+
+const REPLY_LOOKUP_MS = 2000
+
+type ReplyCtx = { prefix: string; meta: Record<string, string> }
+
+/** Quote prefix + meta for a `+draft/reply` message; null when there is no (usable) reply tag. */
+async function replyContext(conn: Connection, tags: Record<string, string> | undefined, peer: string): Promise<ReplyCtx | null> {
+  const id = replyTagOf(tags)
+  if (id === null) return null
+  if (id === 'malformed') {
+    process.stderr.write(`smalltalk: ignoring malformed +draft/reply tag ${JSON.stringify(String(tags?.['+draft/reply'] ?? tags?.['draft/reply'])).slice(0, 80)}\n`)
+    return null
+  }
+  const st = getState(conn.config.host, conn.config.port)
+  let quoted: BufferedMsg | null | undefined = st.replies.get(id)
+  if (!quoted) {
+    let p = st.replyLookups.get(id)
+    if (!p) {
+      p = chathistoryAround(conn, peer, id).finally(() => st.replyLookups.delete(id))
+      st.replyLookups.set(id, p)
+    }
+    quoted = await p
+  }
+  return {
+    prefix: replyPrefix(quoted, id),
+    meta: { reply_to: id, ...(quoted ? { reply_to_nick: quoted.nick } : {}) },
+  }
+}
+
+/** Attach the quote to the utterance; it is shown only in front of a high-priority notification, never in `text`. */
+function withReply(reply: ReplyCtx | null, route: (m: Incoming) => void): (m: Incoming) => void {
+  return reply ? (m) => route({ ...m, reply }) : route
+}
+
+/**
+ * One message by msgid: `CHATHISTORY AROUND <peer> msgid=<id> 3`, through the same batch collection
+ * as fetch_history (an extra pendingHistory entry with its own key). Limit 3, not 1: ergo's AROUND
+ * starts BEFORE the selector, so 1 may return the neighbour; the hit is picked by msgid.
+ * Never rejects: null on timeout, an error or a miss. A timed-out entry stays as a tombstone for a
+ * while, so a late batch is absorbed by it instead of by the next fetch_history on that target.
+ */
+function chathistoryAround(conn: Connection, peer: string, msgid: string): Promise<BufferedMsg | null> {
+  const st = getState(conn.config.host, conn.config.port)
+  const target = /^[#&]/.test(peer) ? peer.toLowerCase() : `dm:${peer.toLowerCase()}`
+  const key = `reply:${msgid}`
+  return new Promise<BufferedMsg | null>((resolve) => {
+    const timer = setTimeout(() => {
+      resolve(null)
+      setTimeout(() => { if (st.pendingHistory.get(key) === entry) st.pendingHistory.delete(key) }, 30_000)
+    }, REPLY_LOOKUP_MS)
+    const entry: PendingHistory = {
+      target, batchId: null, messages: [], timer, reject: () => resolve(null),
+      resolve: (msgs) => {
+        clearTimeout(timer)
+        const m = msgs.find((h) => h.msgid === msgid)
+        if (m) st.replies.set(msgid, { nick: m.nick, text: m.text, target: peer })
+        resolve(m ? st.replies.get(msgid)! : null)
+      },
+    }
+    st.pendingHistory.set(key, entry)
+    try {
+      conn.client.raw(`CHATHISTORY AROUND ${peer} msgid=${msgid} 3`)
+    } catch {
+      clearTimeout(timer); st.pendingHistory.delete(key); resolve(null)
+    }
+  })
 }
 
 /**
@@ -619,7 +708,7 @@ async function deliverDm(conn: Connection, m: DmMessage, target: string, inc: In
   const recs = inc.refs as Array<{ ts: string; nick: string; text: string; msgid?: string }>
   let ok = false
   try {
-    await emitDm(conn, m, target, false, inc.cls, inc.parts)
+    await emitDm(conn, m, target, false, inc.cls, inc.parts, inc.reply)
     ok = !clientGone
   } catch (e) {
     process.stderr.write(`smalltalk: WARNING DM notification failed, not marked delivered (replay will retry): ${e instanceof Error ? e.message : e}\n`)
@@ -668,6 +757,7 @@ function routeChannel(conn: Connection, channel: string, nick: string, m: Incomi
       account,
       human,
       parts,
+      reply: m.reply,
     })
     return
   }
@@ -684,6 +774,7 @@ function routeChannel(conn: Connection, channel: string, nick: string, m: Incomi
       account,
       human,
       parts,
+      reply: m.reply,
     })
     return
   }
@@ -710,6 +801,7 @@ function routeChannel(conn: Connection, channel: string, nick: string, m: Incomi
       shared,
       smallGroup,
       parts,
+      reply: m.reply,
     })
     return
   }
@@ -769,6 +861,8 @@ type Incoming = {
   parts: number
   /** `ref` of every fragment (DM records to mark delivered after the notification went out). */
   refs: unknown[]
+  /** quote + meta of a `+draft/reply` message */
+  reply?: ReplyCtx
 }
 
 /**
@@ -783,10 +877,11 @@ type Incoming = {
  * kolejnosci). Wyjatek: batch ze znacznikiem [k/n] to czesc serii kilku batchy (planBatches) —
  * ten idzie do bufora jak kazdy fragment serii; komplet [k/n] i tak leci natychmiast.
  */
-function coalesceIncoming(conn: Connection, event: { target: string; nick: string; message: string; tags?: Record<string, string>; batch?: { type: string } }, ts: string, cls: Classified, route: (m: Incoming) => void, ref?: unknown) {
+function coalesceIncoming(conn: Connection, event: { target: string; nick: string; message: string; tags?: Record<string, string>; batch?: { type: string } }, ts: string, cls: Classified, route: (m: Incoming) => void, ref?: unknown, standalone = false) {
   const source = normalizeHost(conn.config.host)
   const key = coalesceKey(source, event.nick, event.target)
-  const wholeBatch = event.batch?.type === MULTILINE_BATCH && !parseChunkMarker(event.message)
+  // standalone: a reply (`+draft/reply`) is one utterance with its own quote — not glued to neighbours
+  const wholeBatch = (standalone || event.batch?.type === MULTILINE_BATCH) && !parseChunkMarker(event.message)
   if (COALESCE_WINDOW_MS <= 0 || wholeBatch) {
     if (wholeBatch) coalescer.flushKey(key)
     route({ text: event.message, body: event.message, ts, cls, parts: 1, refs: ref === undefined ? [] : [ref] })
@@ -804,7 +899,7 @@ function coalesceIncoming(conn: Connection, event: { target: string; nick: strin
   }))
 }
 
-async function emitDm(conn: Connection, m: DmMessage, target: string, replayed: boolean, cls?: Classified, parts?: number): Promise<void> {
+async function emitDm(conn: Connection, m: DmMessage, target: string, replayed: boolean, cls?: Classified, parts?: number, reply?: ReplyCtx): Promise<void> {
   const source = normalizeHost(conn.config.host)
   const { verifiedPrefix, account, human } = cls ?? await classifySender(m.tags, m.nick, target, m.text, source)
   await emitHighPriority({
@@ -818,6 +913,7 @@ async function emitDm(conn: Connection, m: DmMessage, target: string, replayed: 
     human,
     replayed,
     parts,
+    reply,
   })
 }
 
@@ -1265,10 +1361,14 @@ pool.onBatchStartChathistory = (conn, event) => {
   const target = (event.params[0] ?? '').toLowerCase()
   // For DM history, the batch target is a nick (no # prefix) — use "dm:nick" key
   const historyKey = target.startsWith('#') ? target : `dm:${target}`
-  const pending = st.pendingHistory.get(historyKey)
-  if (pending) {
+  // The oldest request for this target still waiting for its batch (Map order = request order, and
+  // the server answers in order) — fetch_history/DM replay under the target itself, reply lookups
+  // under their own key with `target` set.
+  for (const [key, pending] of st.pendingHistory) {
+    if ((pending.target ?? key) !== historyKey || pending.batchId !== null) continue
     pending.batchId = event.id
-    st.batchIdToChannel.set(event.id, historyKey)
+    st.batchIdToChannel.set(event.id, key)
+    break
   }
 }
 

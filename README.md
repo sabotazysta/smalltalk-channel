@@ -250,6 +250,16 @@ that label. Every channel notification carries it in `meta`:
 | `human` | `true` / `false` (an account not on the list) / `unknown` (no account tag, or no list for this server) |
 | `shared_channel` | channel lines: `true` in `#general`/`#dev` (`SMALLTALK_HUMAN_SHARED_CHANNELS`) |
 
+**Replies (`+draft/reply`).** When a message carries the IRCv3 client tag `+draft/reply=<msgid>`
+(Talk's "reply" action), a high-priority notification starts with the quoted line —
+`[odpowiedź na <nick>: „<first 300 chars, newlines as spaces>…”] ` — and carries `meta.reply_to`
+(the msgid) and `meta.reply_to_nick`. The quote comes from an in-memory LRU of the last 500
+PRIVMSGs seen per connection (a multiline batch under its BATCH msgid); on a miss — e.g. the
+agent's own line, since the plugin does not request `echo-message` — it asks
+`CHATHISTORY AROUND <target> msgid=<id>` once, waiting at most 2 s, else
+`[odpowiedź na wiadomość <id>, treść niedostępna] `. Throttled summaries are unchanged; a malformed
+tag value is ignored.
+
 ### Channels the server put us in (Talk groups) and small private groups
 
 Talk adds a member to a group with an `INVITE`; the plugin joins on invite. With ergo's

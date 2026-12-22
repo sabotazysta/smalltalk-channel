@@ -22,7 +22,8 @@
     "human.ts",
     "send-ack.ts",
     "send-parts.ts",
-    "coalesce.ts"
+    "coalesce.ts",
+    "reply.ts"
   ],
   "keywords": [
     "claude",
