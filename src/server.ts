@@ -1439,6 +1439,17 @@ pool.onClose = (conn) => {
 
 pool.onSocketClose = (conn) => {
   logConnEvent(`SOCKET_CLOSE nick=${conn.config.nick} host=${conn.config.host}:${conn.config.port}`)
+  // History requests sent on this socket can never be answered on the next one: settle them all
+  // (fetch_history / DM replay reject, reply lookups resolve as unavailable), so none of them —
+  // a timed-out reply lookup holding its place included — claims a batch after the reconnect.
+  const st = getState(conn.config.host, conn.config.port)
+  for (const [key, pending] of [...st.pendingHistory]) {
+    clearTimeout(pending.timer)
+    st.pendingHistory.delete(key)
+    pending.reject(new Error('connection lost before the CHATHISTORY answer'))
+  }
+  st.batchIdToChannel.clear()
+  st.replyLookups.clear()
   // Don't clear joinedChannels — needed for rejoin on reconnect
 }
 

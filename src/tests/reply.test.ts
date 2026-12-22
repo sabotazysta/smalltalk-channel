@@ -237,6 +237,23 @@ describe('+draft/reply end to end', () => {
     expect(String(r?.result?.content?.[0]?.text)).toContain('prawdziwa linia')
   }, 30000)
 
+  test('a lookup cut off by a link drop does not eat the DM replay LATEST after the reconnect', async () => {
+    const { ircd, plugin } = await boot({}, (d) => { d.capLs += ' draft/chathistory' })
+    ircd.beforeHistory = (q) => (q.startsWith('AROUND') ? sleep(3000) : undefined)
+    ircd.send(`@time=${now()};msgid=r19;+draft/reply=own10 ${J} PRIVMSG chilli :przed zerwaniem`)
+    await ircd.waitFor(/^CHATHISTORY AROUND/)
+    ircd.sock!.destroy()  // the AROUND answer goes to the dead socket
+    await sleep(200)
+    ircd.history.push({ nick: 'jedrzej', ts: now(), msgid: 'missed1', text: 'przegapiona' })
+    const end = Date.now() + 15000
+    while (Date.now() < end && !plugin.notes.some((n) => String(n.content).includes('przegapiona'))) await sleep(50)
+    expect(ircd.count(/^CHATHISTORY LATEST jedrzej/)).toBeGreaterThanOrEqual(1)
+    const missed = plugin.notes.find((n) => String(n.content).includes('przegapiona'))
+    expect(missed?.meta?.replayed).toBe('true')
+    const cut = plugin.notes.find((n) => n.meta?.reply_to === 'own10')
+    expect(cut?.content).toBe('[DM from jedrzej]: [odpowiedź na wiadomość own10, treść niedostępna] przed zerwaniem')
+  }, 30000)
+
   test('FAIL CHATHISTORY settles the lookup at once and the next fetch_history gets its own batch', async () => {
     const { ircd, plugin } = await boot()
     ircd.aroundFail = true
