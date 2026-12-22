@@ -275,7 +275,14 @@ function multipartWarning(n: number): string {
 import { joinPieces, parseMultilineCap, planBatches } from './outgoing'
 import { randomBytes } from 'node:crypto'
 import IRC from 'irc-framework'
+import { ReplyBuffer, replyTagOf, replyPrefix, type BufferedMsg } from './reply'
 type PendingHistory = {
+  /** History target (channel, or `dm:<nick>`) when the map key is not that target itself. */
+  target?: string
+  /** Socket generation the request was SENT on (set by sendHistory); only the current one is matched. */
+  gen?: number
+  /** reply lookup that timed out: still owns the next answer for its target (the server replies in order) */
+  abandoned?: boolean
   batchId: string | null
   lastMultilineId?: string
   messages: HistoryMessage[]
@@ -310,6 +317,9 @@ type ConnState = {
   dmReplaySince: string | undefined  // state.lastTs snapshot taken at REGISTERED
   dmInFlight: InFlight  // live DM fragments accepted but not yet delivered: dedup key -> server-time ms
   dmFailed: InFlight  // DMs whose notification failed (not marked): the watermark stays below them until delivered
+  replies: ReplyBuffer  // msgid -> recently seen PRIVMSG, for `+draft/reply` quotes (reply.ts)
+  replyLookups: Map<string, Promise<BufferedMsg | null>>  // CHATHISTORY AROUND in flight, per `<peer> <msgid>`
+  historyGen: number  // socket generation: +1 on every socket close (see sendHistory)
 }
 
 const connStates = new Map<string, ConnState>()
@@ -353,6 +363,9 @@ function getState(host: string, port: number): ConnState {
       dmReplaySince: undefined,
       dmInFlight: new Map(),
       dmFailed: new Map(),
+      replies: new ReplyBuffer(),
+      replyLookups: new Map(),
+      historyGen: 0,
     }
     connStates.set(key, s)
   }
@@ -424,6 +437,8 @@ function emitHighPriority(opts: {
   /** Ile PRIVMSG-ow sklejono w te jedna wypowiedz. W meta, nie w tresci — informacja
    *  diagnostyczna nie ma zasmiecac tego, co czyta odbiorca. */
   parts?: number
+  /** `+draft/reply`: reply_to / reply_to_nick in meta (the quote itself is part of `content`) */
+  reply?: ReplyCtx
 }): Promise<void> {
   return mcp.notification({
     method: 'notifications/claude/channel',
@@ -441,6 +456,7 @@ function emitHighPriority(opts: {
         ...(opts.replayed ? { replayed: 'true' } : {}),
         ...(opts.smallGroup ? { small_group: 'true' } : {}),
         ...(opts.parts && opts.parts > 1 ? { parts: String(opts.parts) } : {}),
+        ...opts.reply?.meta,
       },
     },
   })
@@ -529,6 +545,13 @@ async function handleMessage(conn: Connection, event: {
     return
   }
 
+  // Every live PRIVMSG (a multiline batch arrives here already joined, under the BATCH's msgid)
+  // is kept for quoting when someone replies to it. Own lines only with echo-message, which the
+  // plugin does not request — a reply to one of ours is resolved via CHATHISTORY instead.
+  const isOwn = event.nick === myNick
+  const peer = /^[#&]/.test(event.target) || isOwn ? event.target : event.nick
+  if (event.tags?.msgid) st.replies.set(event.tags.msgid, { nick: event.nick, text: event.message, target: peer })
+
   // Count live messages (excludes chathistory replays; includes own for accurate totals)
   if (event.nick !== conn.config.nick) totalMessagesReceived++
 
@@ -584,9 +607,11 @@ async function handleMessage(conn: Connection, event: {
       // Receipt signal: show "typing…" to the sender, like the Telegram plugin does.
       st.typing.onDmReceived(conn.client, myNick, event.nick)
       const cls = await classifySender(event.tags, event.nick, event.target, event.message, source)
-      coalesceIncoming(conn, event, ts, cls, (m) => {
+      // `+draft/reply` quote: buffer, or at most REPLY_LOOKUP_MS of CHATHISTORY on a miss
+      const reply = await replyContext(conn, event.tags, peer)
+      coalesceIncoming(conn, event, ts, cls, withReply(reply, (m) => {
         trackDelivery(deliverDm(conn, { ...rec, text: m.body, ts: m.ts, tags: event.tags }, event.target, m))
-      }, rec)
+      }), rec, reply !== null)
     })
     return
   }
@@ -600,7 +625,103 @@ async function handleMessage(conn: Connection, event: {
   // +i and member count decide the small-group tier: wait (bounded) for a MODE/NAMES just asked
   if (!st.modesKnown.has(targetLower) && !SHARED_CHANNELS.has(targetLower)) await awaitChannelInfo(conn, targetLower)
 
-  coalesceIncoming(conn, event, ts, cls, (m) => routeChannel(conn, event.target, event.nick, m))
+  const reply = await replyContext(conn, event.tags, peer)
+  coalesceIncoming(conn, event, ts, cls, withReply(reply, (m) => routeChannel(conn, event.target, event.nick, m)), undefined, reply !== null)
+}
+
+const REPLY_LOOKUP_MS = 2000
+// How long a timed-out lookup keeps its place in the answer queue. ergo answers one client's
+// commands in order, so its late answer still comes before any later request's; past fetch_history's
+// own 10 s timeout a request queued behind it would have failed anyway.
+const REPLY_TOMBSTONE_MS = 10_000
+// Per-lookup sequence: every AROUND sent has its own pendingHistory entry (one waiter per answer);
+// a later lookup for the same msgid must never overwrite one still holding its place.
+let replyLookupSeq = 0
+
+type ReplyCtx = { prefix: string; meta: Record<string, string> }
+
+/** Quote prefix + meta for a `+draft/reply` message; null when there is no (usable) reply tag. */
+async function replyContext(conn: Connection, tags: Record<string, string> | undefined, peer: string): Promise<ReplyCtx | null> {
+  const id = replyTagOf(tags)
+  if (id === null) return null
+  if (id === 'malformed') {
+    process.stderr.write(`smalltalk: ignoring malformed +draft/reply tag ${JSON.stringify(String(tags?.['+draft/reply'] ?? tags?.['draft/reply'])).slice(0, 80)}\n`)
+    return null
+  }
+  const st = getState(conn.config.host, conn.config.port)
+  let quoted: BufferedMsg | null | undefined = st.replies.get(id)
+  // only a line from THIS conversation is quoted: a msgid from another channel/DM (guessed, or
+  // copied) must not leak that conversation's text here
+  if (quoted && quoted.target.toLowerCase() !== peer.toLowerCase()) quoted = null
+  else if (!quoted) {
+    const lk = `${peer.toLowerCase()} ${id}`
+    let p = st.replyLookups.get(lk)
+    if (!p) {
+      p = chathistoryAround(conn, peer, id).finally(() => st.replyLookups.delete(lk))
+      st.replyLookups.set(lk, p)
+    }
+    quoted = await p
+  }
+  return {
+    prefix: replyPrefix(quoted, id),
+    meta: { reply_to: id, ...(quoted ? { reply_to_nick: quoted.nick } : {}) },
+  }
+}
+
+/** Attach the quote to the utterance; it is shown only in front of a high-priority notification, never in `text`. */
+function withReply(reply: ReplyCtx | null, route: (m: Incoming) => void): (m: Incoming) => void {
+  return reply ? (m) => route({ ...m, reply }) : route
+}
+
+/**
+ * The ONLY way a request enters pendingHistory. Not connected ⇒ nothing is registered or sent
+ * (returns false; the caller settles at once). Otherwise the entry records the socket generation it
+ * is sent on, and batch/FAIL matching considers only the current generation — so a request created
+ * or sent on an old socket can never claim an answer on a new one.
+ */
+function sendHistory(conn: Connection, key: string, entry: PendingHistory, line: string): boolean {
+  if (conn.status !== 'connected') return false
+  const st = getState(conn.config.host, conn.config.port)
+  entry.gen = st.historyGen
+  st.pendingHistory.set(key, entry)
+  conn.client.raw(line)
+  return true
+}
+
+/**
+ * One message by msgid: `CHATHISTORY AROUND <peer> msgid=<id> 3`, through the same batch collection
+ * as fetch_history (an extra pendingHistory entry with its own key). Limit 3, not 1: ergo's AROUND
+ * starts BEFORE the selector, so 1 may return the neighbour; the hit is picked by msgid.
+ * Never rejects: null on timeout, FAIL, an error or a miss. After a timeout the entry stays for
+ * REPLY_TOMBSTONE_MS and still takes the next answer for its target (batch or FAIL), whatever it
+ * holds — answers come in request order, so its late answer is absorbed instead of being handed to
+ * the next fetch_history on that target (whose own batch would then be lost).
+ */
+function chathistoryAround(conn: Connection, peer: string, msgid: string): Promise<BufferedMsg | null> {
+  const st = getState(conn.config.host, conn.config.port)
+  const target = /^[#&]/.test(peer) ? peer.toLowerCase() : `dm:${peer.toLowerCase()}`
+  const key = `reply:${++replyLookupSeq} ${target} ${msgid}`
+  return new Promise<BufferedMsg | null>((resolve) => {
+    const timer = setTimeout(() => {
+      resolve(null)
+      entry.abandoned = true
+      setTimeout(() => { if (st.pendingHistory.get(key) === entry) st.pendingHistory.delete(key) }, REPLY_TOMBSTONE_MS)
+    }, REPLY_LOOKUP_MS)
+    const entry: PendingHistory = {
+      target, batchId: null, messages: [], timer, reject: () => resolve(null),
+      resolve: (msgs) => {
+        clearTimeout(timer)
+        const m = msgs.find((h) => h.msgid === msgid)
+        if (m) st.replies.set(msgid, { nick: m.nick, text: m.text, target: peer })
+        resolve(m ? st.replies.get(msgid)! : null)
+      },
+    }
+    let sent = false
+    try {
+      sent = sendHistory(conn, key, entry, `CHATHISTORY AROUND ${peer} msgid=${msgid} 3`)
+    } catch {}
+    if (!sent) { clearTimeout(timer); st.pendingHistory.delete(key); resolve(null) }
+  })
 }
 
 /**
@@ -619,7 +740,7 @@ async function deliverDm(conn: Connection, m: DmMessage, target: string, inc: In
   const recs = inc.refs as Array<{ ts: string; nick: string; text: string; msgid?: string }>
   let ok = false
   try {
-    await emitDm(conn, m, target, false, inc.cls, inc.parts)
+    await emitDm(conn, m, target, false, inc.cls, inc.parts, inc.reply)
     ok = !clientGone
   } catch (e) {
     process.stderr.write(`smalltalk: WARNING DM notification failed, not marked delivered (replay will retry): ${e instanceof Error ? e.message : e}\n`)
@@ -647,6 +768,9 @@ function routeChannel(conn: Connection, channel: string, nick: string, m: Incomi
   const source = normalizeHost(conn.config.host)
   const { verifiedPrefix, account, human } = m.cls
   const { ts, body, parts } = m
+  // the reply quote goes AFTER the framing (server prefix, signature label, [MENTION]/<nick>), so
+  // nothing in quoted text can stand where the markers are; throttled summaries show no quote
+  const shown = (m.reply?.prefix ?? '') + body
 
   // Receipt signal for channels, addressed messages only: a mention, or a small +i group.
   const mentioned = isMention(m.text, myNick)
@@ -659,7 +783,7 @@ function routeChannel(conn: Connection, channel: string, nick: string, m: Incomi
   // TIER 1: #urgent
   if (targetLower === gateChannel) {
     void emitHighPriority({
-      content: `${prefix}${verifiedPrefix}[${channel}] <${nick}> ${body}`,
+      content: `${prefix}${verifiedPrefix}[${channel}] <${nick}> ${shown}`,
       channel,
       nick,
       ts,
@@ -668,6 +792,7 @@ function routeChannel(conn: Connection, channel: string, nick: string, m: Incomi
       account,
       human,
       parts,
+      reply: m.reply,
     })
     return
   }
@@ -675,7 +800,7 @@ function routeChannel(conn: Connection, channel: string, nick: string, m: Incomi
   // TIER 1: Mentions
   if (mentioned) {
     void emitHighPriority({
-      content: `${prefix}${verifiedPrefix}[MENTION] <${nick}> in ${channel}: ${body}`,
+      content: `${prefix}${verifiedPrefix}[MENTION] <${nick}> in ${channel}: ${shown}`,
       channel,
       nick,
       ts,
@@ -684,6 +809,7 @@ function routeChannel(conn: Connection, channel: string, nick: string, m: Incomi
       account,
       human,
       parts,
+      reply: m.reply,
     })
     return
   }
@@ -699,7 +825,7 @@ function routeChannel(conn: Connection, channel: string, nick: string, m: Incomi
   // lines), so ~35 agents don't each take an extra turn per human line.
   if (human === 'true' && (!shared || HUMAN_HIGH_SHARED)) {
     void emitHighPriority({
-      content: `${prefix}${verifiedPrefix}[HUMAN] [${channel}] <${nick}> ${body}`,
+      content: `${prefix}${verifiedPrefix}[HUMAN] [${channel}] <${nick}> ${shown}`,
       channel,
       nick,
       ts,
@@ -710,6 +836,7 @@ function routeChannel(conn: Connection, channel: string, nick: string, m: Incomi
       shared,
       smallGroup,
       parts,
+      reply: m.reply,
     })
     return
   }
@@ -769,6 +896,8 @@ type Incoming = {
   parts: number
   /** `ref` of every fragment (DM records to mark delivered after the notification went out). */
   refs: unknown[]
+  /** quote + meta of a `+draft/reply` message */
+  reply?: ReplyCtx
 }
 
 /**
@@ -783,10 +912,11 @@ type Incoming = {
  * kolejnosci). Wyjatek: batch ze znacznikiem [k/n] to czesc serii kilku batchy (planBatches) —
  * ten idzie do bufora jak kazdy fragment serii; komplet [k/n] i tak leci natychmiast.
  */
-function coalesceIncoming(conn: Connection, event: { target: string; nick: string; message: string; tags?: Record<string, string>; batch?: { type: string } }, ts: string, cls: Classified, route: (m: Incoming) => void, ref?: unknown) {
+function coalesceIncoming(conn: Connection, event: { target: string; nick: string; message: string; tags?: Record<string, string>; batch?: { type: string } }, ts: string, cls: Classified, route: (m: Incoming) => void, ref?: unknown, standalone = false) {
   const source = normalizeHost(conn.config.host)
   const key = coalesceKey(source, event.nick, event.target)
-  const wholeBatch = event.batch?.type === MULTILINE_BATCH && !parseChunkMarker(event.message)
+  // standalone: a reply (`+draft/reply`) is one utterance with its own quote — not glued to neighbours
+  const wholeBatch = (standalone || event.batch?.type === MULTILINE_BATCH) && !parseChunkMarker(event.message)
   if (COALESCE_WINDOW_MS <= 0 || wholeBatch) {
     if (wholeBatch) coalescer.flushKey(key)
     route({ text: event.message, body: event.message, ts, cls, parts: 1, refs: ref === undefined ? [] : [ref] })
@@ -804,11 +934,11 @@ function coalesceIncoming(conn: Connection, event: { target: string; nick: strin
   }))
 }
 
-async function emitDm(conn: Connection, m: DmMessage, target: string, replayed: boolean, cls?: Classified, parts?: number): Promise<void> {
+async function emitDm(conn: Connection, m: DmMessage, target: string, replayed: boolean, cls?: Classified, parts?: number, reply?: ReplyCtx): Promise<void> {
   const source = normalizeHost(conn.config.host)
   const { verifiedPrefix, account, human } = cls ?? await classifySender(m.tags, m.nick, target, m.text, source)
   await emitHighPriority({
-    content: `${serverPrefix(conn)}${replayed ? REPLAY_MARKER + ' ' : ''}${verifiedPrefix}[DM from ${m.nick}]: ${m.text}`,
+    content: `${serverPrefix(conn)}${replayed ? REPLAY_MARKER + ' ' : ''}${verifiedPrefix}[DM from ${m.nick}]: ${reply?.prefix ?? ''}${m.text}`,
     channel: 'dm',
     nick: m.nick,
     ts: m.ts,
@@ -818,6 +948,7 @@ async function emitDm(conn: Connection, m: DmMessage, target: string, replayed: 
     human,
     replayed,
     parts,
+    reply,
   })
 }
 
@@ -878,7 +1009,10 @@ function chathistoryTargetsPage(conn: Connection, since: string, limit: number):
       for (const t of types) conn.client.removeListener(`batch start ${t}`, onBatch)
     }
     // irc-framework emits `batch start` once the whole batch is in, with its commands attached
+    const st = getState(conn.config.host, conn.config.port)
+    const gen = st.historyGen
     const onBatch = (event: { commands?: Array<{ command: string; params: string[] }> }) => {
+      if (st.historyGen !== gen) return  // an answer on a newer socket is not ours (see sendHistory)
       done()
       const targets: Array<{ nick: string; ts: string }> = []
       let rawCount = 0
@@ -892,6 +1026,7 @@ function chathistoryTargetsPage(conn: Connection, since: string, limit: number):
       resolve({ targets, rawCount })
     }
     const timer = setTimeout(() => { done(); reject(new Error('CHATHISTORY TARGETS timed out')) }, DM_REPLAY_QUERY_TIMEOUT_MS)
+    if (conn.status !== 'connected') { done(); reject(new Error('not connected: CHATHISTORY TARGETS not sent')); return }
     for (const t of types) conn.client.on(`batch start ${t}`, onBatch)
     conn.client.raw(`CHATHISTORY TARGETS timestamp=${since} timestamp=${TARGETS_END} ${limit}`)
   })
@@ -910,8 +1045,10 @@ function chathistoryLatest(conn: Connection, nick: string, since: string, limit:
       st.pendingHistory.delete(historyKey)
       reject(new Error('CHATHISTORY LATEST timed out'))
     }, DM_REPLAY_QUERY_TIMEOUT_MS)
-    st.pendingHistory.set(historyKey, { batchId: null, messages: [], resolve, reject, timer })
-    conn.client.raw(`CHATHISTORY LATEST ${nick} timestamp=${since} ${limit}`)
+    if (!sendHistory(conn, historyKey, { batchId: null, messages: [], resolve, reject, timer }, `CHATHISTORY LATEST ${nick} timestamp=${since} ${limit}`)) {
+      clearTimeout(timer)
+      reject(new Error('not connected: CHATHISTORY LATEST not sent'))
+    }
   }).then((msgs) => msgs.map((m) => ({ ...m, ts: m.tags?.time ?? m.ts })))  // server time, see the live DM path
 }
 
@@ -1265,10 +1402,33 @@ pool.onBatchStartChathistory = (conn, event) => {
   const target = (event.params[0] ?? '').toLowerCase()
   // For DM history, the batch target is a nick (no # prefix) — use "dm:nick" key
   const historyKey = target.startsWith('#') ? target : `dm:${target}`
-  const pending = st.pendingHistory.get(historyKey)
-  if (pending) {
+  // The oldest request for this target still waiting for its batch (Map order = request order, and
+  // the server answers in order) — fetch_history/DM replay under the target itself, reply lookups
+  // under their own key with `target` set.
+  for (const [key, pending] of st.pendingHistory) {
+    if ((pending.target ?? key) !== historyKey || pending.batchId !== null || pending.gen !== st.historyGen) continue
     pending.batchId = event.id
-    st.batchIdToChannel.set(event.id, historyKey)
+    st.batchIdToChannel.set(event.id, key)
+    break
+  }
+}
+
+// `FAIL CHATHISTORY <code> <subcommand> [<target>] :text` — ergo names the target only for
+// INVALID_TARGET (MESSAGE_ERROR / INVALID_PARAMS carry just the subcommand), so the refusal is
+// matched by ORDER: it answers the oldest request still waiting (timed-out lookups included). The
+// request is settled now (a reply lookup resolves null, fetch_history rejects) instead of claiming
+// the next request's batch. TARGETS has its own listener (chathistoryTargetsPage), not this queue.
+// Known edge: a request already dropped from the map (fetch_history after 10 s, a lookup after
+// ~12 s) whose FAIL comes later still is attributed to the next waiter, which then fails wrongly.
+pool.onFail = (conn, params) => {
+  if ((params[0] ?? '').toUpperCase() !== 'CHATHISTORY' || (params[2] ?? '').toUpperCase() === 'TARGETS') return
+  const st = getState(conn.config.host, conn.config.port)
+  for (const [key, pending] of st.pendingHistory) {
+    if (pending.batchId !== null || pending.gen !== st.historyGen) continue
+    clearTimeout(pending.timer)
+    st.pendingHistory.delete(key)
+    pending.reject(new Error(`server refused CHATHISTORY: ${params.slice(1).join(' ')}`))
+    return
   }
 }
 
@@ -1303,6 +1463,18 @@ pool.onClose = (conn) => {
 
 pool.onSocketClose = (conn) => {
   logConnEvent(`SOCKET_CLOSE nick=${conn.config.nick} host=${conn.config.host}:${conn.config.port}`)
+  // History requests sent on this socket can never be answered on the next one: settle them all
+  // (fetch_history / DM replay reject, reply lookups resolve as unavailable), so none of them —
+  // a timed-out reply lookup holding its place included — claims a batch after the reconnect.
+  const st = getState(conn.config.host, conn.config.port)
+  for (const [key, pending] of [...st.pendingHistory]) {
+    clearTimeout(pending.timer)
+    st.pendingHistory.delete(key)
+    pending.reject(new Error('connection lost before the CHATHISTORY answer'))
+  }
+  st.batchIdToChannel.clear()
+  st.replyLookups.clear()
+  st.historyGen++
   // Don't clear joinedChannels — needed for rejoin on reconnect
 }
 
@@ -1798,8 +1970,10 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
             st.pendingHistory.delete(historyKey)
             reject(new Error('CHATHISTORY request timed out — server may not support the chathistory capability'))
           }, 10_000)
-          st.pendingHistory.set(historyKey, { batchId: null, messages: [], resolve, reject, timer })
-          conn.client.raw(`CHATHISTORY LATEST ${channel} * ${limit}`)
+          if (!sendHistory(conn, historyKey, { batchId: null, messages: [], resolve, reject, timer }, `CHATHISTORY LATEST ${channel} * ${limit}`)) {
+            clearTimeout(timer)
+            reject(new Error(`not connected to ${normalizeHost(conn.config.host)} — fetch_history needs a live connection, try again after reconnect`))
+          }
         })
 
         if (messages.length === 0) {
