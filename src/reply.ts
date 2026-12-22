@@ -32,7 +32,8 @@ export class ReplyBuffer {
 
   set(msgid: string, msg: BufferedMsg): void {
     this.m.delete(msgid)
-    this.m.set(msgid, msg)
+    // one char over the quote limit is kept, so replyPrefix still knows to add `…`
+    this.m.set(msgid, { ...msg, text: Array.from(msg.text).slice(0, REPLY_QUOTE_MAX_CHARS + 1).join('') })
     if (this.m.size > this.max) this.m.delete(this.m.keys().next().value as string)
   }
 
@@ -45,10 +46,16 @@ export class ReplyBuffer {
   get size(): number { return this.m.size }
 }
 
-/** `[odpowiedź na <nick>: „<quote>”] ` — newlines collapsed, at most 300 chars, `…` when cut. */
+// Quoted text is someone else's words: it must not be able to close the quote and fake the
+// framing the agent trusts ([verified-operator], [DM from …], <nick>). Brackets, quote marks and
+// angle brackets are swapped for look-alikes that are not markers.
+const DEFANG: Record<string, string> = { '[': '(', ']': ')', '„': '"', '”': '"', '<': '‹', '>': '›' }
+const defang = (t: string) => t.replace(/[\[\]„”<>]/g, (c) => DEFANG[c])
+
+/** `[odpowiedź na <nick>: „<quote>”] ` — newlines collapsed, at most 300 chars, `…` when cut, defanged. */
 export function replyPrefix(quoted: { nick: string; text: string } | null, msgid: string): string {
   if (!quoted) return `[odpowiedź na wiadomość ${msgid}, treść niedostępna] `
   const flat = Array.from(quoted.text.replace(/\s*[\r\n]+\s*/g, ' '))
   const q = flat.length > REPLY_QUOTE_MAX_CHARS ? flat.slice(0, REPLY_QUOTE_MAX_CHARS).join('') + '…' : flat.join('')
-  return `[odpowiedź na ${quoted.nick}: „${q}”] `
+  return `[odpowiedź na ${defang(quoted.nick.replace(/\s+/g, ''))}: „${defang(q)}”] `
 }

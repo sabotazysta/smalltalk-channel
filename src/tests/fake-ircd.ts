@@ -24,6 +24,8 @@ export class FakeIrcd {
   history: Array<{ nick: string; ts: string; msgid: string; text: string; tags?: string }> = []
   /** Channel/DM lines answered to CHATHISTORY AROUND <target> msgid=<id> <limit> (`from` sent it to `to`). */
   aroundHistory: Array<{ from: string; to: string; ts: string; msgid: string; text: string }> = []
+  /** true: AROUND is refused with `FAIL CHATHISTORY MESSAGE_ERROR AROUND <target> :…` */
+  aroundFail = false
   /** Awaited before a CHATHISTORY query is answered (gets the query line minus the command). */
   beforeHistory: ((query: string) => void | Promise<void>) | null = null
   private buf = ''
@@ -150,6 +152,7 @@ export class FakeIrcd {
       for (const m of rows) this.send(`@batch=${id};time=${m.ts};msgid=${m.msgid}${m.tags ? ';' + m.tags : ''} :${m.nick}!u@h PRIVMSG ${this.forcedNick} :${m.text}`)
       this.send(`:fake BATCH -${id}`)
     } else if (sub === 'AROUND') {
+      if (this.aroundFail) { this.send(`:fake FAIL CHATHISTORY MESSAGE_ERROR AROUND ${rest[1]} :Messages could not be retrieved`); return }
       // ergo-like: starts one line BEFORE the selector, so the hit is not necessarily first
       const i = this.aroundHistory.findIndex((m) => `msgid=${m.msgid}` === rest[2])
       const rows = i < 0 ? [] : this.aroundHistory.slice(Math.max(0, i - 1), Math.max(0, i - 1) + Number(rest[3]))

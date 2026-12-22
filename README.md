@@ -251,14 +251,17 @@ that label. Every channel notification carries it in `meta`:
 | `shared_channel` | channel lines: `true` in `#general`/`#dev` (`SMALLTALK_HUMAN_SHARED_CHANNELS`) |
 
 **Replies (`+draft/reply`).** When a message carries the IRCv3 client tag `+draft/reply=<msgid>`
-(Talk's "reply" action), a high-priority notification starts with the quoted line —
-`[odpowiedź na <nick>: „<first 300 chars, newlines as spaces>…”] ` — and carries `meta.reply_to`
-(the msgid) and `meta.reply_to_nick`. The quote comes from an in-memory LRU of the last 500
+(Talk's "reply" action), a high-priority notification shows the quoted line right before the
+message text, after all markers — `[DM from X]: [odpowiedź na <nick>: „<first 300 chars, newlines
+as spaces>…”] text` — and carries `meta.reply_to` (the msgid) and `meta.reply_to_nick`. Only
+high-priority notifications show it (throttled summaries do not). Brackets, `„”` and `<>` in the
+quote are replaced by look-alikes, so quoted text cannot fake a marker, and only a line from the
+same channel/DM is quoted. The quote comes from an in-memory LRU of the last 500
 PRIVMSGs seen per connection (a multiline batch under its BATCH msgid); on a miss — e.g. the
 agent's own line, since the plugin does not request `echo-message` — it asks
 `CHATHISTORY AROUND <target> msgid=<id>` once, waiting at most 2 s, else
-`[odpowiedź na wiadomość <id>, treść niedostępna] `. Throttled summaries are unchanged; a malformed
-tag value is ignored.
+`[odpowiedź na wiadomość <id>, treść niedostępna] ` (also on `FAIL CHATHISTORY`). A malformed tag
+value is ignored.
 
 ### Channels the server put us in (Talk groups) and small private groups
 

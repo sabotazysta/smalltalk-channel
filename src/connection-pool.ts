@@ -127,7 +127,10 @@ export class ConnectionPool {
   public onTopic?: (conn: Connection, event: { channel: string; topic: string; nick?: string }) => void
   // Channel modes: `full` = RPL_CHANNELMODEIS (the whole set), otherwise a MODE change.
   public onChannelModes?: (conn: Connection, event: { channel: string; modes: Array<{ mode: string }>; full: boolean }) => void
-  public onBatchStartChathistory?: (conn: Connection, event: { id: string; type: string; params: string[] }) => void
+  // irc-framework emits `batch start` once the whole batch is in, with its lines in `commands`
+  public onBatchStartChathistory?: (conn: Connection, event: { id: string; type: string; params: string[]; commands?: Array<{ tags?: Record<string, string> }> }) => void
+  /** Standard replies `FAIL <command> <code> [context…] :text` (params without the FAIL itself). */
+  public onFail?: (conn: Connection, params: string[]) => void
   public onBatchEndChathistory?: (conn: Connection, event: { id: string; type: string; params: string[] }) => void
 
   async connect(config: ConnectionConfig): Promise<void> {
@@ -254,6 +257,10 @@ export class ConnectionPool {
       batch?: { id: string; type: string; params: string[] }
     }) => {
       if (!multiline.offer(event)) this.onMessage?.(conn, event)
+    })
+
+    client.on('unknown command', (c: { command: string; params: string[] }) => {
+      if (c.command === 'FAIL') this.onFail?.(conn, c.params)
     })
 
     client.on('batch start chathistory', (event: { id: string; type: string; params: string[] }) => {
