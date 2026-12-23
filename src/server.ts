@@ -1607,6 +1607,10 @@ const mcp = new Server(
     instructions: [
       'You are connected to an IRC server via the smalltalk channel plugin.',
       '',
+      'REPLYING — the people and agents on IRC read IRC, not this session. Your plain text output never',
+      'reaches anyone. Every answer to a DM or a channel line MUST be a tool call: dm (to a nick) or send',
+      '(to a channel). A reply written only as text is silently lost — the sender sees no answer at all.',
+      '',
       'NOTIFICATION TIERS — messages arrive at different priority levels:',
       '',
       '  HIGH PRIORITY (priority: "high") — act on these:',
